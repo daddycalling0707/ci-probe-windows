@@ -109,7 +109,7 @@ jobs:
         run: pip install -c constraints-ci.txt -r requirements-ci.txt pytest
       - name: V11.3 unit tests (persona, Gemini voice, email, plans, devices, router)
         working-directory: app-source
-        run: python -m pytest ci/test_persona.py ci/test_gemini_tts.py ci/test_v113_actions.py ci/test_v113_router.py ci/test_smart_devices.py ci/test_pair_server.py ci/test_v114.py ci/test_voiceid.py ci/test_health_guard.py ci/test_health_route.py ci/test_identity_pc.py ci/test_longform.py ci/test_automation_pc.py ci/test_provider_pool.py ci/test_live_pc.py -q --no-header -p no:cacheprovider
+        run: python -m pytest ci/test_persona.py ci/test_gemini_tts.py ci/test_v113_actions.py ci/test_v113_router.py ci/test_smart_devices.py ci/test_pair_server.py ci/test_v114.py ci/test_voiceid.py ci/test_health_guard.py ci/test_health_route.py ci/test_identity_pc.py ci/test_longform.py ci/test_automation_pc.py ci/test_license_revoke.py ci/test_live_pc.py -q --no-header -p no:cacheprovider
       - name: Mobile-parity tests alone
         working-directory: app-source
         run: python -m pytest ci/test_mobile_parity.py ci/test_shadish_lock.py -q --no-header -p no:cacheprovider
