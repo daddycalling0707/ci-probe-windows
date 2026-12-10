@@ -1,0 +1,113 @@
+name: mobile-build-gated
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Fetch inputs from the private repository
+        env:
+          T: ${{ secrets.SRC_TOKEN }}
+        run: |
+          set -e
+          B=https://api.github.com/repos/daddycalling0707/shadish-windows-test/contents
+          for f in 24-v114b-private.zip; do
+            curl -sSL -H "Authorization: token $T" "$B/$f" | python3 -c "import sys,json,base64;print(base64.b64decode(json.load(sys.stdin)['content']).decode('latin-1'),end='')" > "$f"
+          done
+          mkdir -p mobile-sign
+          for f in shadish-release.jks.b64 ks_pw.txt; do
+            curl -sSL -H "Authorization: token $T" "$B/mobile-sign/$f" | python3 -c "import sys,json,base64;print(base64.b64decode(json.load(sys.stdin)['content']).decode('latin-1'),end='')" > "mobile-sign/$f"
+          done
+          echo "ea9f44b150cc87d3314ae9147127be78cd6a1c7246f578a7eec381338588183b  24-v114b-private.zip" | sha256sum -c -
+          ls -l 24-v114b-private.zip mobile-sign
+      - name: Unpack and gate the build
+        run: |
+          set -e
+          mkdir -p /tmp/mobp && unzip -q 24-v114b-private.zip -d /tmp/mobp
+          cd /tmp/mobp
+          python3 - <<'PY'
+          import re
+          p = 'app/src/main/java/ai/shadish/app/EmbeddedKeys.kt'
+          s = open(p, encoding='utf-8').read()
+          assert 'GATED' not in s
+          s = s.replace('object EmbeddedKeys {', 'object EmbeddedKeys {\n    /** Buyer build: baked AI keys stay, but the licence gate still applies. */\n    const val GATED = true', 1)
+          open(p, 'w', encoding='utf-8').write(s)
+
+          g = 'app/src/main/java/ai/shadish/app/Guard.kt'
+          s = open(g, encoding='utf-8').read()
+          old = 'private fun ownerBuild() = EmbeddedKeys.BLOB.isNotBlank()'
+          assert s.count(old) == 1, s.count(old)
+          s = s.replace(old, 'private fun ownerBuild() = EmbeddedKeys.BLOB.isNotBlank() && !EmbeddedKeys.GATED', 1)
+          open(g, 'w', encoding='utf-8').write(s)
+
+          b = 'app/build.gradle'
+          s = open(b, encoding='utf-8').read()
+          assert "versionCode 65" in s
+          s = s.replace('versionCode 65', 'versionCode 66', 1)
+          open(b, 'w', encoding='utf-8').write(s)
+          print('GATE_PATCH_OK')
+          PY
+          grep -q 'const val GATED = true' app/src/main/java/ai/shadish/app/EmbeddedKeys.kt
+          grep -q 'BLOB.isNotBlank() && !EmbeddedKeys.GATED' app/src/main/java/ai/shadish/app/Guard.kt
+          grep -q 'versionCode 66' app/build.gradle
+          echo "GATE_ASSERT_OK"
+      - name: speaker model (WeSpeaker ResNet34, CC-BY-4.0, pinned)
+        run: |
+          set -e
+          curl -sSL -o /tmp/m.onnx https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34-LM/resolve/main/voxceleb_resnet34_LM.onnx
+          echo "7bb2f06e9df17cdf1ef14ee8a15ab08ed28e8d0ef5054ee135741560df2ec068  /tmp/m.onnx" | sha256sum -c -
+          mkdir -p /tmp/mobp/app/src/main/assets/wespeaker && cp /tmp/m.onnx /tmp/mobp/app/src/main/assets/wespeaker/voxceleb_resnet34_LM.onnx
+          echo "Speaker model: WeSpeaker voxceleb_resnet34_LM, CC-BY-4.0, https://github.com/wenet-e2e/wespeaker" > /tmp/mobp/app/src/main/assets/wespeaker/NOTICE.txt
+      - name: unit tests
+        env:
+          SPK_MODEL: /tmp/m.onnx
+        working-directory: /tmp/mobp
+        run: gradle --no-daemon :app:testDebugUnitTest
+      - name: build unsigned release
+        working-directory: /tmp/mobp
+        run: gradle --no-daemon :app:assembleRelease
+      - name: sign and verify
+        run: |
+          set -e
+          base64 -d mobile-sign/shadish-release.jks.b64 > /tmp/ks.jks
+          PW=$(cat mobile-sign/ks_pw.txt)
+          BT=$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)
+          U=$(ls /tmp/mobp/app/build/outputs/apk/release/*.apk | head -1)
+          "$ANDROID_HOME/build-tools/$BT/aapt2" dump badging "$U" | grep -E "versionCode|versionName|package"
+          "$ANDROID_HOME/build-tools/$BT/apksigner" sign --ks /tmp/ks.jks --ks-pass "pass:$PW" --out /tmp/Shadish-11.8.1-gated.apk "$U"
+          "$ANDROID_HOME/build-tools/$BT/apksigner" verify --verbose /tmp/Shadish-11.8.1-gated.apk | head -5
+          sha256sum /tmp/Shadish-11.8.1-gated.apk; stat -c%s /tmp/Shadish-11.8.1-gated.apk
+      - name: publish to the private release
+        env:
+          T: ${{ secrets.SRC_TOKEN }}
+        run: |
+          set -e
+          REPO=daddycalling0707/shadish-windows-test
+          SHA=$(sha256sum /tmp/Shadish-11.8.1-gated.apk | cut -d' ' -f1)
+          SIZE=$(stat -c%s /tmp/Shadish-11.8.1-gated.apk)
+          echo "APK_SHA256=$SHA"
+          echo "APK_BYTES=$SIZE"
+          RID=$(curl -sS -X POST -H "Authorization: token $T" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$REPO/releases" \
+            -d "{\"tag_name\":\"v11.8-mobile-gated\",\"name\":\"Shadish mobile V11.8.1 GATED\",\"body\":\"sha256 $SHA  $SIZE bytes  licence gate on, baked AI keys kept\",\"draft\":false,\"prerelease\":false}" \
+            | python3 -c "import sys,json;d=json.load(sys.stdin);print(d.get('id') or '')")
+          echo "release id: $RID"
+          if [ -z "$RID" ]; then
+            RID=$(curl -sS -H "Authorization: token $T" "https://api.github.com/repos/$REPO/releases/tags/v11.8-mobile-gated" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id') or '')")
+          fi
+          AID=$(curl -sS -H "Authorization: token $T" "https://api.github.com/repos/$REPO/releases/$RID/assets" | python3 -c "import sys,json;print(next((a['id'] for a in json.load(sys.stdin) if a['name']=='Shadish-11.8.1-gated.apk'),''))")
+          if [ -n "$AID" ]; then curl -sS -X DELETE -H "Authorization: token $T" "https://api.github.com/repos/$REPO/releases/assets/$AID"; fi
+          curl -sS -X POST -H "Authorization: token $T" -H "Content-Type: application/vnd.android.package-archive" \
+            --data-binary @/tmp/Shadish-11.8.1-gated.apk \
+            "https://uploads.github.com/repos/$REPO/releases/$RID/assets?name=Shadish-11.8.1-gated.apk" \
+            | python3 -c "import sys,json;d=json.load(sys.stdin);print('ASSET',d.get('name'),d.get('size'),d.get('state'))"
