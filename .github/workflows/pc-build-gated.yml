@@ -1,0 +1,303 @@
+name: pc-build-gated
+on: workflow_dispatch
+env:
+  PYTHONIOENCODING: utf-8
+permissions:
+  contents: read
+jobs:
+  pc-final:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch build inputs from the private repository
+        shell: pwsh
+        env:
+          SRC_TOKEN: ${{ secrets.SRC_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $priv = 'daddycalling0707/shadish-windows-test'
+          $h = @{ Authorization = "token $env:SRC_TOKEN"; Accept = 'application/vnd.github.raw' }
+          $hj = @{ Authorization = "token $env:SRC_TOKEN"; Accept = 'application/vnd.github+json' }
+          $me = Invoke-RestMethod -Uri 'https://api.github.com/user' -Headers $hj
+          Write-Host ('AUTH_LOGIN=' + $me.login)
+          $base = "https://api.github.com/repos/$priv/contents"
+          $want = @()
+          foreach ($it in (Invoke-RestMethod -Uri "$base/?ref=main" -Headers $hj)) {
+            if ($it.type -eq 'file' -and ($it.name -like '*.py' -or $it.name -eq 'setup3.iss' -or $it.name -eq '16-pc-v113p-src.zip' -or ($it.name -eq '1-lockpatch-v11p.zip' -or $it.name -eq '1-lockpatch-v11.zip'))) { $want += $it.name }
+          }
+          New-Item -ItemType Directory -Path 28-avatar-pack -Force | Out-Null
+          foreach ($f in $want) {
+            $u = '{0}/{1}?ref=main' -f $base, $f
+            Invoke-WebRequest -Uri $u -Headers $h -OutFile $f
+            if (-not (Test-Path $f)) { throw "fetch failed: $f" }
+          }
+          Write-Host ('INPUTS_FETCHED=' + $want.Count)
+          $sh = (Get-FileHash 16-pc-v113p-src.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($sh -ne 'ccb2bcd664a6cc862a09d192727f63a299cf6ccf55e3ec9697aeb10497ebb59a') { throw 'Source hash mismatch' }
+          $lh = (Get-FileHash 1-lockpatch-v11p.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($lh -ne 'b3d32532202de790320c763dd289c0505fcf29a8b8be8ad5cfa9d7aba83c8952') { throw 'lockpatch hash mismatch' }
+          $lh11 = (Get-FileHash 1-lockpatch-v11.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($lh11 -ne 'f883249d6e293591dcaf7f77496fd69834e61a6fec53c17c7558121e6d8b901b') { throw 'lockpatch v11 hash mismatch' }
+          Write-Host 'INPUTS_VERIFIED'
+      - name: Verify and unpack source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $hash = (Get-FileHash .\16-pc-v113p-src.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne 'ccb2bcd664a6cc862a09d192727f63a299cf6ccf55e3ec9697aeb10497ebb59a') { throw 'Source hash mismatch' }
+          Expand-Archive .\16-pc-v113p-src.zip -DestinationPath .
+      - name: Add single-PC license lock v3 (GATED customer build)
+        working-directory: app-source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $h = (Get-FileHash ..\1-lockpatch-v11.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($h -ne 'f883249d6e293591dcaf7f77496fd69834e61a6fec53c17c7558121e6d8b901b') { throw 'lockpatch hash mismatch' }
+          Expand-Archive ..\1-lockpatch-v11.zip -DestinationPath ..\lp2
+          Copy-Item ..\lp2\shadish_lock.py . -Force
+          Copy-Item ..\lp2\test_shadish_lock.py ci\ -Force
+          python ..\lp2\patch_lock2.py
+          if ($LASTEXITCODE -ne 0) { throw 'lock patch failed' }
+          if (-not (Select-String -Path app.py -Pattern 'shadish_lock.gate' -Quiet)) { throw 'gate missing' }
+          if (-not (Select-String -Path app.py -Pattern 'def _entry' -Quiet)) { throw 'entry transform missing' }
+          if (-not (Select-String -Path app.py -Pattern 'seed_provider_config' -Quiet)) { throw 'pre-gate seed missing' }
+          if (-not (Test-Path launcher.py)) { throw 'launcher missing' }
+          python ..\23-patch-license-revoke.py
+          if ($LASTEXITCODE -ne 0) { throw 'revoke patch failed' }
+          python ..\22-patch-v114-customer.py
+          if ($LASTEXITCODE -ne 0) { throw 'v11.4 customer patch failed' }
+          python ..\26-patch-v1142.py
+          if ($LASTEXITCODE -ne 0) { throw 'v11.4.2 patch failed' }
+          python ..\28-patch-v118.py
+          if ($LASTEXITCODE -ne 0) { throw 'v11.8 patch failed' }
+          python ..\34-patch-live.py
+          if ($LASTEXITCODE -ne 0) { throw 'live talk patch failed' }
+          if (-not (Test-Path live_pc.py)) { throw 'live talk module missing' }
+          if (-not (Select-String -Path app.py -Pattern '_idg' -Quiet)) { throw 'identity guard missing' }
+          if (-not (Select-String -Path app.py -Pattern 'shadish_lock.gate' -Quiet)) { throw 'gate missing after v11.4' }
+          if (Select-String -Path app.py -Pattern 'provider_pool|verify-master|quit_guarded' -Quiet) { throw 'owner-only code leaked into the customer build' }
+          if (Test-Path provider_pool.py) { throw 'provider pool present in customer build' }
+          if (-not (Select-String -Path v114.py -Pattern 'CUSTOMER = True' -Quiet)) { throw 'customer flag missing' }
+          Write-Host 'GATED_BUILD_OK'
+      - name: Remove the AI avatar module the patch chain installs
+        working-directory: app-source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python ..\strip_avatar.py .
+          if ($LASTEXITCODE -ne 0) { throw 'avatar strip failed' }
+      - name: Compute hidden imports (original-source AST scan)
+        working-directory: app-source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Copy-Item ..\lp2\gen_hidden.py . -Force
+          python gen_hidden.py
+          if ($LASTEXITCODE -ne 0) { throw 'hidden scan failed' }
+          if (-not (Test-Path ci_extra_hidden.txt)) { throw 'hidden imports missing' }
+          Remove-Item gen_hidden.py
+          Add-Content -Path ci_extra_hidden.txt -Value "v114`nvoiceid`nprovider_pool"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        working-directory: app-source
+        run: pip install -c constraints-ci.txt -r requirements-ci.txt pytest
+      - name: V11.3 unit tests (persona, Gemini voice, email, plans, devices, router)
+        working-directory: app-source
+        run: python -m pytest ci/test_persona.py ci/test_gemini_tts.py ci/test_v113_actions.py ci/test_v113_router.py ci/test_smart_devices.py ci/test_pair_server.py ci/test_v114.py ci/test_voiceid.py ci/test_health_guard.py ci/test_health_route.py ci/test_identity_pc.py ci/test_longform.py ci/test_automation_pc.py ci/test_provider_pool.py ci/test_live_pc.py -q --no-header -p no:cacheprovider
+      - name: Mobile-parity tests alone
+        working-directory: app-source
+        run: python -m pytest ci/test_mobile_parity.py ci/test_shadish_lock.py -q --no-header -p no:cacheprovider
+      - name: Compile app core to a native module (Cython, free toolchain)
+        working-directory: app-source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pip install cython setuptools wheel
+          New-Item -ItemType Directory -Path ..\native -Force | Out-Null
+          Copy-Item app.py ..\native\app.py -Force
+          Copy-Item ..\lp2\cy_setup.py ..\native\setup.py -Force
+          Push-Location ..\native
+          python setup.py build_ext --inplace
+          if ($LASTEXITCODE -ne 0) { throw 'native compile failed' }
+          Pop-Location
+          $pyd = Get-ChildItem ..\native\app.*.pyd -ErrorAction Stop | Select-Object -First 1
+          Copy-Item $pyd.FullName .\ -Force
+          Remove-Item app.py -Force
+          if (Test-Path app.py) { throw 'app.py source still present' }
+          Write-Host ('NATIVE_CORE=' + $pyd.Name + ' BYTES=' + (Get-Item $pyd.Name).Length)
+      - name: Protect (obfuscate Shadish modules with PyArmor, fail if not applied)
+        working-directory: app-source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pip install pyarmor cython setuptools wheel
+          $mods = Get-ChildItem -Filter *.py | Where-Object { $_.Name -notmatch '(_check|^test_|^conftest)' } | ForEach-Object { $_.Name }
+          $fallback = @()
+          foreach ($m in $mods) {
+            pyarmor gen -O ..\obf $m | Out-Null
+            if ($LASTEXITCODE -ne 0) { Write-Host ('PYARMOR_TRIAL_SKIP=' + $m); $fallback += $m }
+          }
+          Copy-Item ..\obf\*.py . -Force -ErrorAction SilentlyContinue
+          Get-ChildItem ..\obf -Directory -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName . -Recurse -Force }
+          foreach ($m in $fallback) {
+            $base = [IO.Path]::GetFileNameWithoutExtension($m)
+            $dir = '..\native_' + $base
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+            Copy-Item $m (Join-Path $dir $m) -Force
+            $setup = "from setuptools import setup, Extension`nfrom Cython.Build import cythonize`nsetup(ext_modules=cythonize([Extension('$base', ['$m'], extra_compile_args=['/O1', '/bigobj'])], language_level=3))"
+            Set-Content -Path (Join-Path $dir 'setup.py') -Value $setup
+            Push-Location $dir
+            python setup.py build_ext --inplace
+            if ($LASTEXITCODE -ne 0) { throw ('native fallback compile failed for ' + $m) }
+            Pop-Location
+            $pyd = Get-ChildItem (Join-Path $dir ($base + '.*.pyd')) -ErrorAction Stop | Select-Object -First 1
+            Copy-Item $pyd.FullName .\ -Force
+            Remove-Item $m -Force
+            Write-Host ('NATIVE_FALLBACK=' + $base)
+          }
+          foreach ($m in $fallback) { if (Test-Path $m) { throw ('fallback source still present: ' + $m) } }
+          if (Test-Path app.py) { throw 'app.py source still present' }
+          if (-not (Get-ChildItem app.*.pyd -ErrorAction SilentlyContinue)) { throw 'native core missing' }
+          if (-not (Test-Path ci_extra_hidden.txt)) { throw 'hidden imports missing' }
+          if (Select-String -Path mobile_parity.py -Pattern 'def ' -Quiet) { throw 'mobile_parity.py still readable' }
+          Write-Host ('PROTECTED_MODULES=' + $mods.Count + ' NATIVE_FALLBACKS=' + $fallback.Count)
+      - name: Build onedir
+        working-directory: app-source
+        run: pyinstaller build.spec --distpath ..\dist --workpath ..\build --noconfirm
+      - name: Verify bundle contents (tkinter, native core, pyarmor runtime)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $i = 'dist\Shadish\_internal'
+          if (-not (Get-ChildItem $i -Filter 'app.*.pyd' -ErrorAction SilentlyContinue)) { throw 'app native core missing from bundle' }
+          if (-not (Get-ChildItem $i -Filter '_tkinter*.pyd' -ErrorAction SilentlyContinue)) { throw '_tkinter missing from bundle' }
+          if (-not (Test-Path (Join-Path $i '_tcl_data'))) { throw 'tcl runtime dir missing from bundle' }
+          if (-not (Test-Path (Join-Path $i '_tk_data'))) { throw 'tk runtime dir missing from bundle' }
+          if (-not (Get-ChildItem $i -Directory -Filter 'pyarmor_runtime_*' -ErrorAction SilentlyContinue)) { throw 'pyarmor runtime missing from bundle' }
+          Get-ChildItem $i -Filter 'webview_ui*' | ForEach-Object { $_.Name }
+          Write-Host 'BUNDLE_CONTENTS_OK'
+      - name: Bundle Vosk English and Hindi small models
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest -Uri 'https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip' -OutFile model.zip
+          Invoke-WebRequest -Uri 'https://alphacephei.com/vosk/models/vosk-model-small-hi-0.22.zip' -OutFile model-hi.zip
+          Expand-Archive model.zip -DestinationPath dist\Shadish\models
+          Expand-Archive model-hi.zip -DestinationPath dist\Shadish\models
+          Get-ChildItem dist\Shadish | Select-Object -First 20 | ForEach-Object { $_.Name }
+      - name: Bundle natural Hindi voice model
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dst = 'dist\Shadish\_internal\models\indic-tiny-tts-hindi'
+          New-Item -ItemType Directory -Path "$dst\onnx" -Force | Out-Null
+          $base = 'https://huggingface.co/sulabhkatiyar/indic-tiny-tts-hindi/resolve/34047bc79bcc38ed77260edbf0e1637e8493a4c7'
+          $files = @(
+            @{rel='config.json'; sha='4078fd217dc171808b58f05b5ed78f85d78126bf7bf46351186fcf039411f66d'},
+            @{rel='onnx/text_encoder.onnx'; sha='38df505ea822800d91a13bdc4a670f81ee964e9e0fe24a705590859fe7cfd08f'; bytes=17695838},
+            @{rel='onnx/flow_decoder.onnx'; sha='923a0472ec4d4c05c43bfc8ea512f8f762cf447b9f6ce1f01043144e1f6d1252'; bytes=19169253},
+            @{rel='onnx/vocoder.onnx'; sha='44d36238a761750447038895ab194e2378f6f4ba2c2d089a4766fa52810ef353'; bytes=54150036},
+            @{rel='onnx/onnx_manifest.json'; sha='30ce6bb339f2d27b0aada791c57f4197b2dd9ddd7d710dbcb36eb095bd5f762f'}
+          )
+          foreach ($f in $files) {
+            $out = Join-Path $dst ($f.rel -replace '/', '\')
+            Invoke-WebRequest -Uri "$base/$($f.rel)" -OutFile $out
+            $h = (Get-FileHash $out -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($h -ne $f.sha) { throw "Natural voice model hash mismatch: $($f.rel) got $h" }
+            if ($f.bytes -and (Get-Item $out).Length -ne $f.bytes) { throw "Natural voice model size mismatch: $($f.rel)" }
+          }
+          Write-Host 'MODEL_BUNDLED=ok'
+      - name: Natural Hindi voice synthesis check
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path natural-voice-evidence -Force | Out-Null
+          python -c "import sys; sys.path.insert(0,'app-source'); import time; from indic_tiny_tts.export.onnx_infer import TinyTTSOnnx; t0=time.time(); tts=TinyTTSOnnx('dist/Shadish/_internal/models/indic-tiny-tts-hindi', threads=2); print('NV_LOAD_S=%.2f' % (time.time()-t0)); t1=time.time(); tts.tts_to_file('Namaste sir, aaj Muzaffarpur mein mausam achha hai.', 'natural-voice-evidence/hindi-tts-runner.wav'); print('NV_SYNTH_S=%.2f' % (time.time()-t1)); print('NV_SAMPLE_RATE=%d' % tts.sample_rate)"
+          if ($LASTEXITCODE -ne 0) { throw 'Natural voice synthesis failed on Windows runtime' }
+          python -c "import wave,hashlib; w=wave.open('natural-voice-evidence/hindi-tts-runner.wav'); d=w.getnframes()/w.getframerate(); print('NV_WAV_SECONDS=%.2f' % d); print('NV_WAV_SHA256=' + hashlib.sha256(open('natural-voice-evidence/hindi-tts-runner.wav','rb').read()).hexdigest()); raise SystemExit(0 if d > 1.0 else 1)"
+          if ($LASTEXITCODE -ne 0) { throw 'Natural voice wav duration implausible' }
+      - name: Bundle speaker-recognition model (WeSpeaker ResNet34, CC-BY-4.0)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dst = 'dist\Shadish\_internal\models\wespeaker'
+          New-Item -ItemType Directory -Path $dst -Force | Out-Null
+          $out = Join-Path $dst 'voxceleb_resnet34_LM.onnx'
+          Invoke-WebRequest -Uri 'https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34-LM/resolve/main/voxceleb_resnet34_LM.onnx' -OutFile $out
+          $h = (Get-FileHash $out -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($h -ne '7bb2f06e9df17cdf1ef14ee8a15ab08ed28e8d0ef5054ee135741560df2ec068') { throw "speaker model hash mismatch $h" }
+          Set-Content -Path (Join-Path $dst 'NOTICE.txt') -Value 'Speaker model: WeSpeaker voxceleb_resnet34_LM, CC-BY-4.0, https://github.com/wenet-e2e/wespeaker'
+      - name: Package zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist\Shadish -DestinationPath Shadish-PC-V11.8-private.zip
+          (Get-Item Shadish-PC-V11.8-private.zip).Length
+      - name: Build setup exe (installs the Microsoft VC++ runtime when missing)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path stage -Force | Out-Null
+          Copy-Item dist\Shadish stage\Shadish -Recurse
+          choco install innosetup -y --no-progress | Out-Null
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" setup3.iss
+          if ($LASTEXITCODE -ne 0) { throw 'iscc failed' }
+          Get-Item out\*.exe | Format-List Name,Length
+      - name: Remove the VC++ runtime to reproduce a clean PC (best effort)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          Invoke-WebRequest https://aka.ms/vc14/vc_redist.x64.exe -OutFile vcr.exe
+          $p = Start-Process .\vcr.exe -ArgumentList '/uninstall','/quiet','/norestart' -Wait -PassThru
+          "vc uninstall exit=$($p.ExitCode)"
+          "vcruntime140 in System32: " + (Test-Path "$env:WINDIR\System32\vcruntime140.dll")
+      - name: Install with the setup exe and open the installed app
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = "$env:RUNNER_TEMP\shadish-inst"
+          $p = Start-Process -FilePath out\Shadish-Setup-V11.8.exe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$dir" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "installer exit $($p.ExitCode)" }
+          "vcruntime140 in System32 after install: " + (Test-Path "$env:WINDIR\System32\vcruntime140.dll")
+          $n = (Get-ChildItem $dir -Recurse -File).Count
+          Write-Host "installed files: $n"
+          $src = (Get-ChildItem dist\Shadish -Recurse -File).Count
+          if (($n -lt $src) -or ($n -gt ($src + 5))) { throw "file count mismatch $n vs $src" }
+          $proc = Start-Process "$dir\Shadish.exe" -PassThru
+          Start-Sleep -Seconds 30
+          $proc.Refresh()
+          $alive = -not $proc.HasExited
+          $title = ''
+          if ($alive) { $title = $proc.MainWindowTitle }
+          Write-Host "alive=$alive title=[$title]"
+          Get-Process | Where-Object { $_.MainWindowTitle } | ForEach-Object { Write-Host ("WINDOW " + $_.ProcessName + " [" + $_.MainWindowTitle + "]") }
+          $err = Join-Path $env:APPDATA 'Shadish\boot-error.txt'
+          if (Test-Path $err) { Get-Content $err -Tail 30 | ForEach-Object { Write-Host $_ }; throw 'boot error' }
+          if (-not $alive) { throw 'app exited' }
+          if ($title -match 'Activation|damaged|Unhandled|Failed') { throw "bad window: $title" }
+          if (Test-Path (Join-Path $env:APPDATA 'Shadish\license.json')) { Write-Host 'license.json present' } else { Write-Host 'no license.json (no activation used)' }
+          Get-Process -Name Shadish -ErrorAction SilentlyContinue | Stop-Process -Force
+      - name: Publish the setup exe to the private release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.SRC_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $priv = 'daddycalling0707/shadish-windows-test'
+          $s = (Get-FileHash out\Shadish-Setup-V11.8.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sz = (Get-Item out\Shadish-Setup-V11.8.exe).Length
+          "SETUP_SHA256=$s"
+          "SETUP_BYTES=$sz"
+          Copy-Item out\Shadish-Setup-V11.8.exe Shadish-Setup.exe -Force
+          gh release view v11.8-gated --repo $priv *> $null
+          if ($LASTEXITCODE -ne 0) { gh release create v11.8-gated --repo $priv --title 'Shadish PC V11.8 GATED' --notes "sha256 $s" }
+          gh release upload v11.8-gated Shadish-Setup.exe --repo $priv --clobber
+          if ($LASTEXITCODE -ne 0) { throw 'release upload failed' }
+          gh release view v11.8-gated --repo $priv --json assets --jq '.assets[] | .name + " " + (.size|tostring)'
