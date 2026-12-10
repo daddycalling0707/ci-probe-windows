@@ -66,6 +66,9 @@ jobs:
           if (-not (Select-String -Path app.py -Pattern 'def _entry' -Quiet)) { throw 'entry transform missing' }
           if (-not (Select-String -Path app.py -Pattern 'seed_provider_config' -Quiet)) { throw 'pre-gate seed missing' }
           if (-not (Test-Path launcher.py)) { throw 'launcher missing' }
+          (Get-Content shadish_lock.py -Raw) -replace 'V11\.3','V11.8' | Set-Content shadish_lock.py -NoNewline
+          if (Select-String -Path shadish_lock.py -Pattern 'V11\.3' -Quiet) { throw 'old version label still in the lock module' }
+          if (-not (Select-String -Path shadish_lock.py -Pattern 'V11\.8' -Quiet)) { throw 'version label not applied' }
           python ..\23-patch-license-revoke.py
           if ($LASTEXITCODE -ne 0) { throw 'revoke patch failed' }
           python ..\22-patch-v114-customer.py
@@ -290,6 +293,7 @@ jobs:
           if (Test-Path $err) { Get-Content $err -Tail 30 | ForEach-Object { Write-Host $_ }; throw 'boot error' }
           if (-not $alive) { throw 'app exited instead of showing the activation window' }
           if ($title -notmatch 'Activation') { throw "expected the activation window, got [$title]" }
+          if ($title -notmatch 'V11\.8') { throw "activation window does not say V11.8: [$title]" }
           if (Test-Path $lic) { throw 'license.json appeared without any code being entered' }
           Write-Host 'GATE_REFUSED_WITHOUT_CODE_OK'
           Get-Process -Name Shadish -ErrorAction SilentlyContinue | Stop-Process -Force
