@@ -21,16 +21,21 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $false
           $priv = 'daddycalling0707/shadish-windows-test'
           $h = @{ Authorization = "token $env:SRC_TOKEN"; Accept = 'application/vnd.github.raw' }
-          $me = Invoke-RestMethod -Uri 'https://api.github.com/user' -Headers @{ Authorization = "token $env:SRC_TOKEN"; Accept = 'application/vnd.github+json' }
+          $hj = @{ Authorization = "token $env:SRC_TOKEN"; Accept = 'application/vnd.github+json' }
+          $me = Invoke-RestMethod -Uri 'https://api.github.com/user' -Headers $hj
           Write-Host ('AUTH_LOGIN=' + $me.login)
-          $files = @('16-pc-v113p-src.zip','1-lockpatch-v11p.zip','20-patch-nolock.py','21-patch-v114.py','28-patch-v118.py','34-patch-live.py','setup3.iss')
-          foreach ($f in $files) {
-            $u = 'https://api.github.com/repos/{0}/contents/{1}?ref=main' -f $priv, $f
-            Write-Host ('GET ' + $u + ' TOKEN_LEN=' + $env:SRC_TOKEN.Length)
+          $base = "https://api.github.com/repos/$priv/contents"
+          $want = @()
+          foreach ($it in (Invoke-RestMethod -Uri "$base/?ref=main" -Headers $hj)) {
+            if ($it.type -eq 'file' -and ($it.name -like '*.py' -or $it.name -eq 'setup3.iss' -or $it.name -eq '16-pc-v113p-src.zip' -or $it.name -eq '1-lockpatch-v11p.zip')) { $want += $it.name }
+          }
+          New-Item -ItemType Directory -Path 28-avatar-pack -Force | Out-Null
+          foreach ($f in $want) {
+            $u = '{0}/{1}?ref=main' -f $base, $f
             Invoke-WebRequest -Uri $u -Headers $h -OutFile $f
             if (-not (Test-Path $f)) { throw "fetch failed: $f" }
-            Write-Host ("INPUT_OK " + $f + " " + (Get-Item $f).Length)
           }
+          Write-Host ('INPUTS_FETCHED=' + $want.Count)
           $sh = (Get-FileHash 16-pc-v113p-src.zip -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($sh -ne 'ccb2bcd664a6cc862a09d192727f63a299cf6ccf55e3ec9697aeb10497ebb59a') { throw 'Source hash mismatch' }
           $lh = (Get-FileHash 1-lockpatch-v11p.zip -Algorithm SHA256).Hash.ToLowerInvariant()
