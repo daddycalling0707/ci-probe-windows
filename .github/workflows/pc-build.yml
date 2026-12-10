@@ -18,9 +18,12 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $false
           $priv = 'daddycalling0707/shadish-windows-test'
           $h = @{ Authorization = "token $env:SRC_TOKEN"; Accept = 'application/vnd.github.raw' }
+          $me = Invoke-RestMethod -Uri 'https://api.github.com/user' -Headers @{ Authorization = "token $env:SRC_TOKEN"; Accept = 'application/vnd.github+json' }
+          Write-Host ('AUTH_LOGIN=' + $me.login)
           $files = @('16-pc-v113p-src.zip','1-lockpatch-v11p.zip','20-patch-nolock.py','21-patch-v114.py','28-patch-v118.py','34-patch-live.py','setup3.iss')
           foreach ($f in $files) {
-            $u = "https://api.github.com/repos/$priv/contents/$f?ref=main"
+            $u = 'https://api.github.com/repos/{0}/contents/{1}?ref=main' -f $priv, $f
+            Write-Host ('GET ' + $u + ' TOKEN_LEN=' + $env:SRC_TOKEN.Length)
             Invoke-WebRequest -Uri $u -Headers $h -OutFile $f
             if (-not (Test-Path $f)) { throw "fetch failed: $f" }
             Write-Host ("INPUT_OK " + $f + " " + (Get-Item $f).Length)
