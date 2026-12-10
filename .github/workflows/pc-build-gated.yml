@@ -233,6 +233,14 @@ jobs:
           $h = (Get-FileHash $out -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($h -ne '7bb2f06e9df17cdf1ef14ee8a15ab08ed28e8d0ef5054ee135741560df2ec068') { throw "speaker model hash mismatch $h" }
           Set-Content -Path (Join-Path $dst 'NOTICE.txt') -Value 'Speaker model: WeSpeaker voxceleb_resnet34_LM, CC-BY-4.0, https://github.com/wenet-e2e/wespeaker'
+      - name: Anti-tamper integrity manifest (fail closed)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python lp2\gen_integrity.py dist\Shadish lp2\shadish_lock.py
+          if ($LASTEXITCODE -ne 0) { throw 'integrity manifest failed' }
+          if (-not (Test-Path dist\Shadish\_internal\integrity.manifest)) { throw 'manifest missing' }
+          Write-Host 'MANIFEST_OK'
       - name: Package zip
         shell: pwsh
         run: |
@@ -256,15 +264,16 @@ jobs:
           $p = Start-Process .\vcr.exe -ArgumentList '/uninstall','/quiet','/norestart' -Wait -PassThru
           "vc uninstall exit=$($p.ExitCode)"
           "vcruntime140 in System32: " + (Test-Path "$env:WINDIR\System32\vcruntime140.dll")
-      - name: Install with the setup exe and open the installed app
+      - name: Install with the setup exe and verify the gate refuses to open without a code
         shell: pwsh
-        timeout-minutes: 10
+        timeout-minutes: 12
         run: |
           $ErrorActionPreference = 'Stop'
           $dir = "$env:RUNNER_TEMP\shadish-inst"
+          $lic = Join-Path $env:APPDATA 'Shadish\license.json'
+          if (Test-Path $lic) { Remove-Item $lic -Force }
           $p = Start-Process -FilePath out\Shadish-Setup-V11.8.exe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$dir" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "installer exit $($p.ExitCode)" }
-          "vcruntime140 in System32 after install: " + (Test-Path "$env:WINDIR\System32\vcruntime140.dll")
           $n = (Get-ChildItem $dir -Recurse -File).Count
           Write-Host "installed files: $n"
           $src = (Get-ChildItem dist\Shadish -Recurse -File).Count
@@ -275,13 +284,14 @@ jobs:
           $alive = -not $proc.HasExited
           $title = ''
           if ($alive) { $title = $proc.MainWindowTitle }
-          Write-Host "alive=$alive title=[$title]"
+          Write-Host "GATE_PROBE alive=$alive title=[$title]"
           Get-Process | Where-Object { $_.MainWindowTitle } | ForEach-Object { Write-Host ("WINDOW " + $_.ProcessName + " [" + $_.MainWindowTitle + "]") }
           $err = Join-Path $env:APPDATA 'Shadish\boot-error.txt'
           if (Test-Path $err) { Get-Content $err -Tail 30 | ForEach-Object { Write-Host $_ }; throw 'boot error' }
-          if (-not $alive) { throw 'app exited' }
-          if ($title -match 'Activation|damaged|Unhandled|Failed') { throw "bad window: $title" }
-          if (Test-Path (Join-Path $env:APPDATA 'Shadish\license.json')) { Write-Host 'license.json present' } else { Write-Host 'no license.json (no activation used)' }
+          if (-not $alive) { throw 'app exited instead of showing the activation window' }
+          if ($title -notmatch 'Activation') { throw "expected the activation window, got [$title]" }
+          if (Test-Path $lic) { throw 'license.json appeared without any code being entered' }
+          Write-Host 'GATE_REFUSED_WITHOUT_CODE_OK'
           Get-Process -Name Shadish -ErrorAction SilentlyContinue | Stop-Process -Force
       - name: Publish the setup exe to the private release
         shell: pwsh
