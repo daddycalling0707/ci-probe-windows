@@ -20,14 +20,21 @@ jobs:
           T: ${{ secrets.SRC_TOKEN }}
         run: |
           set -e
-          B=https://api.github.com/repos/daddycalling0707/shadish-windows-test/contents
-          for f in 24-v114b-private.zip; do
-            curl -sSL -H "Authorization: token $T" "$B/$f" | python3 -c "import sys,json,base64;print(base64.b64decode(json.load(sys.stdin)['content']).decode('latin-1'),end='')" > "$f"
-          done
-          mkdir -p mobile-sign
-          for f in shadish-release.jks.b64 ks_pw.txt; do
-            curl -sSL -H "Authorization: token $T" "$B/mobile-sign/$f" | python3 -c "import sys,json,base64;print(base64.b64decode(json.load(sys.stdin)['content']).decode('latin-1'),end='')" > "mobile-sign/$f"
-          done
+          python3 - <<'PY'
+          import base64, json, os, urllib.request
+          tok = os.environ['T']
+          B = 'https://api.github.com/repos/daddycalling0707/shadish-windows-test/contents'
+          def grab(path, out):
+              r = urllib.request.Request(B + '/' + path, headers={'Authorization': 'token ' + tok, 'User-Agent': 'ci'})
+              d = json.load(urllib.request.urlopen(r, timeout=90))
+              data = base64.b64decode(d['content'])
+              os.makedirs(os.path.dirname(out) or '.', exist_ok=True)
+              open(out, 'wb').write(data)
+              print('fetched', path, len(data))
+          grab('24-v114b-private.zip', '24-v114b-private.zip')
+          grab('mobile-sign/shadish-release.jks.b64', 'mobile-sign/shadish-release.jks.b64')
+          grab('mobile-sign/ks_pw.txt', 'mobile-sign/ks_pw.txt')
+          PY
           echo "ea9f44b150cc87d3314ae9147127be78cd6a1c7246f578a7eec381338588183b  24-v114b-private.zip" | sha256sum -c -
           ls -l 24-v114b-private.zip mobile-sign
       - name: Unpack and gate the build
