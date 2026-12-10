@@ -9,6 +9,9 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Fetch build inputs from the private repository
         shell: pwsh
         env:
@@ -68,6 +71,13 @@ jobs:
           $av = Get-ChildItem -Path . -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '(?i)avatar.*\.(png|jpg|jpeg|gif|webp)$|portrait' }
           if ($av) { throw ('avatar asset present: ' + ($av.Name -join ',')) }
           Write-Host 'NO_AVATAR_OK'
+      - name: Remove the AI avatar module the patch chain installs
+        working-directory: app-source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python ..\strip_avatar.py .
+          if ($LASTEXITCODE -ne 0) { throw 'avatar strip failed' }
       - name: Compute hidden imports (original-source AST scan)
         working-directory: app-source
         shell: pwsh
