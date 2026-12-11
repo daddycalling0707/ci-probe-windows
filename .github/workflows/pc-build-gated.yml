@@ -79,6 +79,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'v11.8 patch failed' }
           python ..\34-patch-live.py
           if ($LASTEXITCODE -ne 0) { throw 'live talk patch failed' }
+          python ..\40-patch-v118-labels.py
+          if ($LASTEXITCODE -ne 0) { throw 'activation window label patch failed' }
           if (-not (Test-Path live_pc.py)) { throw 'live talk module missing' }
           if (-not (Select-String -Path app.py -Pattern '_idg' -Quiet)) { throw 'identity guard missing' }
           if (-not (Select-String -Path app.py -Pattern 'shadish_lock.gate' -Quiet)) { throw 'gate missing after v11.4' }
