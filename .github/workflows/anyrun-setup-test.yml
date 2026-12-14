@@ -26,6 +26,7 @@ jobs:
           wsl.exe --status 2>&1 | Out-String | Set-Content wsl-before.txt
           wsl.exe -l -v 2>&1 | Out-String | Set-Content wsl-list-before.txt
           Get-Content wsl-list-before.txt | ForEach-Object { Write-Host ("BEFORE_WSL " + ($_ -replace "`0",'')) }
+          exit 0
 
       - name: Batch file line endings
         shell: pwsh
@@ -101,6 +102,7 @@ jobs:
           $keep = { param($s) (($s -split "`n") | Where-Object { $_ -match '^(CHECK_|RESULT)' }) -join "`n" }
           if ((& $keep $d1) -ne (& $keep $d2)) { throw 'two check-only runs disagreed' }
           Write-Host 'NO_CHANGES_OK'
+          exit 0
 
       - name: Real install path, guard rails only
         shell: pwsh
@@ -114,6 +116,25 @@ jobs:
           }
           $virt = ($t -split "`n" | Where-Object { $_ -match 'CHECK_VIRT' })
           Write-Host ("RUNNER_VIRT " + $virt)
+          exit 0
+
+      - name: WSL command flags this setup uses really exist
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $h = (wsl.exe --help 2>&1 | Out-String) -replace "`0",''
+          Set-Content wsl-help.txt $h
+          foreach ($flag in @('--install','--update','--set-default-version','--list','--status','--no-launch','--web-download')) {
+            if ($h -match [regex]::Escape($flag)) { Write-Host ("FLAG_OK " + $flag) } else { Write-Host ("FLAG_MISSING " + $flag) }
+          }
+          if ($h -notmatch [regex]::Escape('--no-launch')) { throw 'wsl.exe on this Windows does not support --no-launch' }
+          if ($h -notmatch [regex]::Escape('--web-download')) { throw 'wsl.exe does not support --web-download' }
+          $o = (wsl.exe --list --online 2>&1 | Out-String) -replace "`0",''
+          Set-Content wsl-online.txt $o
+          Write-Host $o
+          if ($o -notmatch 'Ubuntu') { throw 'Ubuntu is not in the WSL catalogue' }
+          Write-Host 'WSL_FLAGS_OK'
+          exit 0
 
       - name: Upload logs
         if: always()
@@ -126,3 +147,5 @@ jobs:
             selftest.txt
             wsl-list-before.txt
             wsl-list-after.txt
+            wsl-help.txt
+            wsl-online.txt
