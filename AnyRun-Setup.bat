@@ -1,474 +1,424 @@
 @echo off
-setlocal EnableExtensions
+setlocal EnableExtensions EnableDelayedExpansion
 title AnyRun Setup - one click
 rem ===========================================================================
-rem  AnyRun Setup
-rem  Ek hi file. Double-click karo, baaki sab khud ho jayega.
+rem  AnyRun Setup  -  ek hi file. Double-click karo, baaki sab khud ho jayega.
 rem
-rem  It checks the PC, turns on Windows' Linux support (WSL 2), installs a
-rem  Linux distribution, installs the Linux libraries AnyRun needs to run
-rem  Linux programs, and installs the AnyRun app itself if its setup file is
-rem  in the same folder or in your Downloads folder.
+rem  It turns on Windows' Linux support (WSL 2), installs a Linux distribution,
+rem  installs the Linux libraries AnyRun needs, and installs the AnyRun app
+rem  itself if its setup file is next to this file or in your Downloads folder.
 rem
 rem  Options (not needed for normal use):
-rem    --dry-run    check the PC and print what would happen. Changes nothing.
-rem    --self-test  run the built-in checks. Changes nothing.
+rem    --dry-run     check the PC and print what would happen. Changes nothing.
+rem    --self-test   run the built-in checks. Changes nothing.
 rem ===========================================================================
 
 set "ANYRUN_SELF=%~f0"
+set "ACT=install"
 set "ARG=%~1"
+if /i "%ARG%"=="--dry-run" set "ACT=probe"
+if /i "%ARG%"=="--check" set "ACT=probe"
+if /i "%ARG%"=="--self-test" set "ACT=selftest"
 
-if /i "%ARG%"=="--dry-run" goto :ps_probe
-if /i "%ARG%"=="--check"    goto :ps_probe
-if /i "%ARG%"=="--self-test" goto :ps_selftest
+if /i not "%ACT%"=="install" goto :decode
 
-rem ----- normal run: this needs administrator -----
 net session >nul 2>&1
 if errorlevel 1 goto :elevate
-goto :ps_install
+goto :decode
 
 :elevate
 echo.
 echo   Administrator rights are needed for this setup.
-echo   Windows will now ask you. Click "Yes".
+echo   Windows will ask you now. Click "Yes".
 echo.
-powershell -NoProfile -ExecutionPolicy Bypass -Command "try { Start-Process -FilePath $env:ANYRUN_SELF -Verb RunAs | Out-Null } catch { Write-Host ''; Write-Host '  Could not get administrator rights.'; Write-Host '  Right-click AnyRun-Setup.bat and choose: Run as administrator'; Start-Sleep -Seconds 10 }"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath $env:ANYRUN_SELF -Verb RunAs"
+if errorlevel 1 (
+  echo.
+  echo   Administrator rights were refused, so nothing was changed.
+  echo   Right-click AnyRun-Setup.bat and choose "Run as administrator".
+  echo.
+)
 exit /b 1
 
-:ps_probe
-powershell -NoProfile -ExecutionPolicy Bypass -Command "& { param($a) $s=[IO.File]::ReadAllText($env:ANYRUN_SELF); $i=$s.IndexOf('#PSSTART')+8; $j=$s.IndexOf('#PSEND'); if($i -lt 8 -or $j -lt 0){ Write-Host 'SELF_ERROR markers not found'; exit 9 }; iex $s.Substring($i,$j-$i); $r = Main $a; exit $r } 'probe'"
+:decode
+set "TMPD=%TEMP%\anyrun-setup"
+if not exist "%TMPD%" mkdir "%TMPD%" >nul 2>&1
+findstr /b /c:"B64Q" "%~f0" > "%TMPD%\wrapped.txt"
+> "%TMPD%\payload.b64" (
+  for /f "usebackq delims=" %%L in ("%TMPD%\wrapped.txt") do (
+    set "L=%%L"
+    echo !L:~4!
+  )
+)
+certutil -decode "%TMPD%\payload.b64" "%TMPD%\anyrun-setup.ps1" >nul 2>&1
+if not exist "%TMPD%\anyrun-setup.ps1" goto :decodefail
+powershell -NoProfile -ExecutionPolicy Bypass -File "%TMPD%\anyrun-setup.ps1" -Action %ACT%
+set "RC=%ERRORLEVEL%"
 goto :finish
 
-:ps_selftest
-powershell -NoProfile -ExecutionPolicy Bypass -Command "& { param($a) $s=[IO.File]::ReadAllText($env:ANYRUN_SELF); $i=$s.IndexOf('#PSSTART')+8; $j=$s.IndexOf('#PSEND'); if($i -lt 8 -or $j -lt 0){ Write-Host 'SELF_ERROR markers not found'; exit 9 }; iex $s.Substring($i,$j-$i); $r = Main $a; exit $r } 'selftest'"
-goto :finish
-
-:ps_install
-powershell -NoProfile -ExecutionPolicy Bypass -Command "& { param($a) $s=[IO.File]::ReadAllText($env:ANYRUN_SELF); $i=$s.IndexOf('#PSSTART')+8; $j=$s.IndexOf('#PSEND'); if($i -lt 8 -or $j -lt 0){ Write-Host 'SELF_ERROR markers not found'; exit 9 }; iex $s.Substring($i,$j-$i); $r = Main $a; exit $r } 'install'"
-goto :finish
+:decodefail
+echo.
+echo   [FAIL]  Setup ke andar ka script khul nahi paya.
+echo   AnyRun-Setup.bat dobara download karke chalao.
+set "RC=7"
 
 :finish
-if not defined CI (
-  echo.
-  pause
-)
-exit /b %ERRORLEVEL%
-
-#PSSTART
-$ErrorActionPreference = 'Continue'
-$ProgressPreference = 'SilentlyContinue'
-$script:Reboot = $false
-$script:Changed = $false
-$script:Distro = ''
-$script:App = $null
-
-function Say([string]$m) { Write-Host $m }
-function Step([string]$m) { Write-Host ''; Write-Host ('=== ' + $m) }
-function Ok([string]$m) { Write-Host ('  [OK]    ' + $m) }
-function Warn([string]$m) { Write-Host ('  [!!]    ' + $m) }
-function Fail([string]$m) { Write-Host ('  [FAIL]  ' + $m) }
-function Info([string]$m) { Write-Host ('          ' + $m) }
-
-function Clean([string]$s) {
-  if ($null -eq $s) { return '' }
-  return (($s -replace [char]0, '') -replace "`r", '').Trim()
-}
-
-function Run([string]$exe, [string[]]$a, [int]$timeoutSec) {
-  if (-not $timeoutSec) { $timeoutSec = 900 }
-  $out = ''
-  $code = 0
-  try {
-    $p = Start-Process -FilePath $exe -ArgumentList $a -NoNewWindow -PassThru -RedirectStandardOutput "$env:TEMP\anyrun-out.txt" -RedirectStandardError "$env:TEMP\anyrun-err.txt"
-    if (-not $p.WaitForExit($timeoutSec * 1000)) {
-      try { $p.Kill() } catch { }
-      return @{ code = 124; out = 'timed out after ' + $timeoutSec + ' seconds' }
-    }
-    $code = $p.ExitCode
-    $out = (Clean (Get-Content "$env:TEMP\anyrun-out.txt" -Raw -ErrorAction SilentlyContinue)) + "`n" + (Clean (Get-Content "$env:TEMP\anyrun-err.txt" -Raw -ErrorAction SilentlyContinue))
-  } catch {
-    return @{ code = 127; out = (Clean $_.Exception.Message) }
-  }
-  return @{ code = $code; out = $out.Trim() }
-}
-
-function Get-Build {
-  try {
-    $v = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
-    return @{ caption = [string]$v.ProductName; build = [int]$v.CurrentBuildNumber; ubr = [string]$v.UBR }
-  } catch {
-    return @{ caption = 'unknown'; build = 0; ubr = '0' }
-  }
-}
-
-function Get-FeatureState([string]$n) {
-  try {
-    $f = Get-WindowsOptionalFeature -Online -FeatureName $n -ErrorAction Stop
-    return [string]$f.State
-  } catch { return 'unknown' }
-}
-
-function Get-Distros {
-  $r = Run 'wsl.exe' @('-l', '-q') 60
-  if ($r.code -ne 0) { return @() }
-  $lines = (Clean $r.out) -split "`n"
-  $names = @()
-  foreach ($l in $lines) {
-    $t = $l.Trim()
-    if ($t -ne '' -and $t -notmatch '^\s*(Windows Subsystem|Copyright|https?://)' ) { $names += $t }
-  }
-  return $names
-}
-
-function Get-WslStatus {
-  $r = Run 'wsl.exe' @('--status') 60
-  if ($r.code -eq 0) { return $true }
-  return $false
-}
-
-function Get-Virtualization {
-  $h = 'unknown'
-  $fw = 'unknown'
-  try { if ((Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).HypervisorPresent) { $h = 'on' } else { $h = 'off' } } catch { }
-  try {
-    $cpu = Get-CimInstance Win32_Processor -ErrorAction Stop | Select-Object -First 1
-    if ($cpu.VirtualizationFirmwareEnabled -eq $true) { $fw = 'on' } elseif ($cpu.VirtualizationFirmwareEnabled -eq $false) { $fw = 'off' }
-  } catch { }
-  return @{ hypervisor = $h; firmware = $fw }
-}
-
-function Test-Net {
-  try {
-    $null = Invoke-WebRequest -Uri 'https://aka.ms/wslstore' -UseBasicParsing -Method Head -TimeoutSec 25 -ErrorAction Stop
-    return $true
-  } catch {
-    if ($_.Exception.Response) { return $true }
-    return $false
-  }
-}
-
-function Get-RebootPending {
-  $a = Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending'
-  $b = Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'
-  return ($a -or $b)
-}
-
-function Get-AppPath {
-  $c = @(
-    (Join-Path $env:LOCALAPPDATA 'Programs\AnyRun\AnyRun.exe'),
-    (Join-Path $env:ProgramFiles 'AnyRun\AnyRun.exe'),
-    (Join-Path ${env:ProgramFiles(x86)} 'AnyRun\AnyRun.exe')
-  )
-  foreach ($p in $c) { if ($p -and (Test-Path $p)) { return $p } }
-  $keys = @(
-    'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
-    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
-    'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
-  )
-  foreach ($k in $keys) {
-    try {
-      $e = Get-ItemProperty $k -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like 'AnyRun*' } | Select-Object -First 1
-      if ($e) { return ('installed: ' + $e.DisplayName) }
-    } catch { }
-  }
-  return $null
-}
-
-function Find-AppSetup {
-  $dirs = @()
-  try { $dirs += (Split-Path -Parent $env:ANYRUN_SELF) } catch { }
-  if ($env:USERPROFILE) { $dirs += (Join-Path $env:USERPROFILE 'Downloads') }
-  foreach ($d in $dirs) {
-    if ($d -and (Test-Path $d)) {
-      $f = Get-ChildItem -LiteralPath $d -Filter 'AnyRun-Setup*.exe' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-      if ($f) { return $f.FullName }
-    }
-  }
-  return $null
-}
-
-function Show-Probe {
-  $os = Get-Build
-  $virt = Get-Virtualization
-  $featLinux = Get-FeatureState 'Microsoft-Windows-Subsystem-Linux'
-  $featVmp = Get-FeatureState 'VirtualMachinePlatform'
-  $distros = Get-Distros
-  $app = Get-AppPath
-  $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-  $net = Test-Net
-  $arch = if ($env:PROCESSOR_ARCHITECTURE) { $env:PROCESSOR_ARCHITECTURE } else { 'unknown' }
-  $is64 = ($arch -eq 'AMD64' -or $arch -eq 'ARM64')
-  $osOk = ($os.build -ge 19041)
-  $wslStatus = Get-WslStatus
-
-  Say ('CHECK_OS          ' + $os.caption + ' build ' + $os.build)
-  Say ('CHECK_ARCH        ' + $arch)
-  Say ('CHECK_ADMIN       ' + $(if ($admin) { 'yes' } else { 'no' }))
-  Say ('CHECK_INTERNET    ' + $(if ($net) { 'ok' } else { 'no internet' }))
-  Say ('CHECK_VIRT        hypervisor=' + $virt.hypervisor + ' firmware=' + $virt.firmware)
-  Say ('CHECK_FEATURE_WSL ' + $featLinux)
-  Say ('CHECK_FEATURE_VMP ' + $featVmp)
-  Say ('CHECK_WSL_STATUS  ' + $(if ($wslStatus) { 'present' } else { 'absent' }))
-  Say ('CHECK_DISTROS     ' + $(if ($distros.Count -gt 0) { ($distros -join ', ') } else { 'none' }))
-  Say ('CHECK_APP         ' + $(if ($app) { $app } else { 'not installed' }))
-  Say ('CHECK_REBOOT      ' + $(if (Get-RebootPending) { 'pending' } else { 'none' }))
-  Say ('CHECK_OS_SUPPORTED ' + $(if ($osOk) { 'yes' } else { 'no - Windows 10 version 2004 or newer is needed' }))
-
-  $blocked = @()
-  if (-not $osOk) { $blocked += 'Windows is too old' }
-  if (-not $is64) { $blocked += '64-bit Windows is needed' }
-  if (-not $net) { $blocked += 'no internet' }
-  if ($virt.firmware -eq 'off' -and $virt.hypervisor -eq 'off') { $blocked += 'virtualization is off in BIOS' }
-
-  if ($blocked.Count -eq 0) {
-    Say 'RESULT            OK'
-    return 0
-  }
-  Say ('RESULT            BLOCKED: ' + ($blocked -join '; '))
-  return 2
-}
-
-function Main([string]$action) {
-  if ($action -eq 'selftest') { return (Invoke-SelfTest) }
-
-  if ($action -eq 'probe') {
-    Say ''
-    Say '  AnyRun Setup - check only, nothing will be changed.'
-    Say ''
-    $r = Show-Probe
-    Say ''
-    if ($r -eq 0) {
-      Say '  This PC can run the full setup. Double-click AnyRun-Setup.bat to do it.'
-      Say '  What it will do:'
-      Say '    1. Turn on Windows Linux support (WSL 2) - needs one restart'
-      Say '    2. Install a Linux distribution (Ubuntu)'
-      Say '    3. Install the Linux libraries AnyRun needs'
-      Say '    4. Install the AnyRun app'
-    } else {
-      Say '  Fix the lines marked above first, then run the setup again.'
-    }
-    Say ''
-    return $r
-  }
-
-  # ---------------- real install ----------------
-  Say ''
-  Say '  ============================================='
-  Say '   AnyRun Setup'
-  Say '   Windows, Linux aur Android programs - ek PC par'
-  Say '  ============================================='
-  Say ''
-  Say '  Pehle PC check kar raha hoon. Do minute lagenge.'
-
-  $os = Get-Build
-  $virt = Get-Virtualization
-  $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-  $arch = $env:PROCESSOR_ARCHITECTURE
-
-  if (-not $admin) {
-    Fail 'Administrator rights nahi mile. File par right-click karke "Run as administrator" chuno.'
-    return 3
-  }
-  if ($os.build -lt 19041) {
-    Fail ('Ye Windows bahut purana hai (build ' + $os.build + '). Windows 10 version 2004 ya naya chahiye.')
-    return 3
-  }
-  if ($arch -ne 'AMD64' -and $arch -ne 'ARM64') {
-    Fail '64-bit Windows chahiye.'
-    return 3
-  }
-  if (-not (Test-Net)) {
-    Fail 'Internet nahi mil raha. Wi-Fi ya hotspot se jodo, phir file dobara kholo.'
-    return 3
-  }
-  if ($virt.firmware -eq 'off' -and $virt.hypervisor -eq 'off') {
-    Fail 'PC mein virtualization (VT-x) band hai. BIOS mein "Intel Virtualization Technology" on karke file dobara kholo.'
-    return 3
-  }
-  Ok 'PC check pass: Windows, 64-bit, admin, internet - sab theek.'
-
-  # 1. Windows features
-  Step 'Step 1 of 4 - Windows Linux support (WSL 2)'
-  $featLinux = Get-FeatureState 'Microsoft-Windows-Subsystem-Linux'
-  $featVmp = Get-FeatureState 'VirtualMachinePlatform'
-  Info ('Linux subsystem: ' + $featLinux + '   Virtual Machine Platform: ' + $featVmp)
-
-  if ($featLinux -ne 'Enabled' -or $featVmp -ne 'Enabled') {
-    Info 'Windows features on kar raha hoon. Isme 1-3 minute lagte hain, window band mat karna.'
-    if ($featLinux -ne 'Enabled') {
-      $r = Run 'dism.exe' @('/online', '/enable-feature', '/featurename:Microsoft-Windows-Subsystem-Linux', '/all', '/norestart') 900
-      if ($r.code -ne 0 -and $r.code -ne 3010) { Fail ('Linux subsystem on nahi ho paya. Windows ne kaha: ' + $r.out); return 4 }
-      $script:Changed = $true
-    }
-    if ($featVmp -ne 'Enabled') {
-      $r = Run 'dism.exe' @('/online', '/enable-feature', '/featurename:VirtualMachinePlatform', '/all', '/norestart') 900
-      if ($r.code -ne 0 -and $r.code -ne 3010) { Fail ('Virtual Machine Platform on nahi ho paya. Windows ne kaha: ' + $r.out); return 4 }
-      $script:Changed = $true
-    }
-    $script:Reboot = $true
-    Ok 'Windows features on ho gaye.'
-  } else {
-    Ok 'Windows Linux support pehle se on hai - skip.'
-  }
-
-  # 2. WSL 2 engine
-  Step 'Step 2 of 4 - Linux engine (WSL 2)'
-  if ($script:Reboot) {
-    Warn 'Ek restart chahiye, isliye Linux engine abhi install nahi kar sakta.'
-    Info 'Restart ke baad yahi file dobara kholo - yahin se aage badhega. Kuch dobara nahi karna padega.'
-    return (Show-RebootOffer)
-  }
-  $wslOk = Get-WslStatus
-  if ($wslOk) { Ok 'WSL pehle se installed hai - skip.' } else { Info 'WSL install kar raha hoon...' }
-  $r = Run 'wsl.exe' @('--update') 1200
-  if ($r.code -ne 0) {
-    Info 'Normal update nahi chala, online download se try kar raha hoon...'
-    $r = Run 'wsl.exe' @('--update', '--web-download') 1800
-  }
-  if ($r.code -ne 0) { Warn ('WSL update nahi hua: ' + $r.out) } else { Ok 'WSL engine ready.' }
-  $r = Run 'wsl.exe' @('--set-default-version', '2') 120
-  if ($r.code -eq 0) { Ok 'WSL 2 default set.' } else { Warn ('WSL 2 default set nahi hua: ' + $r.out) }
-
-  # 3. Linux distribution
-  Step 'Step 3 of 4 - Linux distribution'
-  $distros = Get-Distros
-  if ($distros.Count -gt 0) {
-    $script:Distro = $distros[0]
-    Ok ('Pehle se ek Linux installed hai: ' + $script:Distro + ' - usi ko use karunga.')
-  } else {
-    Info 'Ubuntu install kar raha hoon (download 400-800 MB). Thoda time lagega.'
-    $r = Run 'wsl.exe' @('--install', '-d', 'Ubuntu', '--no-launch') 2400
-    if ($r.code -ne 0) {
-      Info 'Pehla tareeka nahi chala, doosra try kar raha hoon...'
-      $r = Run 'wsl.exe' @('--install', '-d', 'Ubuntu', '--no-launch', '--web-download') 2400
-    }
-    if ($r.code -ne 0) {
-      Fail ('Ubuntu install nahi ho paya. Windows ne kaha: ' + $r.out)
-      Info 'Aage ka tareeka: Microsoft Store kholo, "Ubuntu" search karke install karo, phir yahi file dobara kholo.'
-      return 5
-    }
-    $distros = Get-Distros
-    if ($distros.Count -eq 0) {
-      Warn 'Ubuntu install hua par list mein nahi dikh raha. Ek restart ke baad yahi file dobara kholo.'
-      $script:Reboot = $true
-      return (Show-RebootOffer)
-    }
-    $script:Distro = $distros[0]
-    Ok ('Linux ready: ' + $script:Distro)
-  }
-
-  # 4. Linux libraries AnyRun needs
-  Step 'Step 4 of 4 - Linux libraries AnyRun needs'
-  Info ('Andar ' + $script:Distro + ' mein libraries install kar raha hoon. 3-8 minute, internet chahiye.')
-  $pkgs = 'ca-certificates curl wget unzip xz-utils file libc6 libstdc++6 libgl1 libgtk-3-0 libnss3 libx11-6 libxext6 libxrender1 libxcomposite1 libxdamage1 libxrandr2 libxi6 libxtst6 libgbm1 libdrm2 libasound2 libpulse0 fonts-dejavu-core dbus-x11 xdg-utils zenity libfuse2 fuse3'
-  $inner = 'export DEBIAN_FRONTEND=noninteractive; apt-get update -y >/dev/null 2>&1; ok=0; skip=""; for p in ' + $pkgs + '; do if apt-get install -y --no-install-recommends "$p" >/dev/null 2>&1; then ok=$((ok+1)); else skip="$skip $p"; fi; done; echo "DEPS_OK=$ok"; echo "DEPS_SKIP=$skip"; command -v wslpath >/dev/null 2>&1 && echo "WSLPATH=yes" || echo "WSLPATH=no"'
-  $r = Run 'wsl.exe' @('-d', $script:Distro, '-u', 'root', '--', 'bash', '-lc', $inner) 3000
-  $txt = $r.out
-  if ($txt -match 'DEPS_OK=(\d+)') {
-    Ok ('Linux libraries install ho gayi: ' + $Matches[1] + ' packages.')
-    if ($txt -match 'DEPS_SKIP=([^\r\n]*)') {
-      $sk = $Matches[1].Trim()
-      if ($sk -ne '') { Info ('Ye packages is Linux par nahi mile (koi baat nahi, ye optional hain): ' + $sk) }
-    }
-    if ($txt -match 'WSLPATH=no') { Warn 'wslpath nahi mila - Linux programs shayad na chalein. Mujhe bata dena.' }
-  } else {
-    Fail 'Linux libraries install nahi ho payi.'
-    Info ('Linux ne kaha: ' + $txt)
-    Info 'Internet check karo aur yahi file dobara kholo. Jo ho chuka hai wo dobara nahi hoga.'
-    return 6
-  }
-
-  # AnyRun app itself
-  Step 'AnyRun app'
-  $app = Get-AppPath
-  if ($app) {
-    Ok ('AnyRun pehle se installed hai: ' + $app)
-  } else {
-    $setup = Find-AppSetup
-    if ($setup) {
-      Info ('Setup file mil gayi: ' + $setup)
-      Info 'AnyRun install kar raha hoon...'
-      try {
-        $p = Start-Process -FilePath $setup -ArgumentList '/S' -PassThru -Wait
-        Start-Sleep -Seconds 5
-        $app = Get-AppPath
-        if ($app) { Ok ('AnyRun install ho gaya: ' + $app) } else { Warn ('AnyRun setup chala par app nahi mila. Exit code: ' + $p.ExitCode) }
-      } catch {
-        Warn ('AnyRun setup nahi chala: ' + $_.Exception.Message)
-      }
-    } else {
-      Warn 'AnyRun ka setup file nahi mila.'
-      Info 'AnyRun-Setup-0.1.0.exe ko isi folder mein rakho aur yahi file dobara kholo - ya use khud install kar lo.'
-    }
-  }
-
-  # Done
-  Say ''
-  Say '  ============================================='
-  if ($script:Reboot) {
-    Say '   Setup poora hua - ek restart baaki hai.'
-    Say '  ============================================='
-    return (Show-RebootOffer)
-  }
-  Say '   Sab ready hai.'
-  Say '  ============================================='
-  Say ''
-  Ok 'Linux (WSL 2) ready'
-  Ok ('Linux distribution: ' + $script:Distro)
-  Ok 'Linux libraries installed'
-  if ($app) { Ok 'AnyRun installed' }
-  Say ''
-  Say '  AnyRun kholo, Linux tile par green hona chahiye.'
-  Say '  Linux program chalane ke liye: Linux tile chuno, file drop karo, Install dabao.'
-  Say '  Android (APK) ke liye ek baat saaf: Microsoft ne Windows ka Android support'
-  Say '  (WSA) 2025 mein band kar diya. Wo download nahi ho sakta, isliye AnyRun'
-  Say '  Android tabhi chalata hai jab WSL jaisa Android package pehle se ho.'
-  Say ''
-  if ($app -and (Test-Path $app)) {
-    $ans = ''
-    if (-not $env:CI -and [Environment]::UserInteractive) {
-      $ans = Read-Host '  AnyRun ab kholun? (Y/N)'
-    }
-    if ($ans -match '^[Yy]') { Start-Process -FilePath $app | Out-Null }
-  }
-  return 0
-}
-
-function Show-RebootOffer {
-  Say ''
-  Say '  Restart karo, phir yahi file dobara double-click karo.'
-  Say '  Restart ke baad setup wahin se aage badhega - jo ho chuka hai wo dobara nahi hoga.'
-  Say ''
-  if (-not $env:CI -and [Environment]::UserInteractive) {
-    $ans = Read-Host '  Abhi restart karun? (Y/N)'
-    if ($ans -match '^[Yy]') {
-      Say '  PC 60 second mein restart hoga. Restart ke baad AnyRun-Setup.bat dobara kholo.'
-      shutdown.exe /r /t 60 /c "AnyRun setup: restart ke baad AnyRun-Setup.bat dobara kholo."
-    } else {
-      Say '  Theek hai. Jab ready ho, PC restart karke file dobara kholo.'
-    }
-  }
-  return 0
-}
-
-function Invoke-SelfTest {
-  $fails = 0
-  $n = 0
-  function T([string]$name, [bool]$cond) {
-    $script:n++
-    if ($cond) { Write-Host ('SELFTEST_OK   ' + $name) } else { Write-Host ('SELFTEST_FAIL ' + $name); $script:fails++ }
-  }
-  T 'clean strips utf16 nul bytes' ((Clean ([string][char]0 + 'Ubuntu' + [char]0)) -eq 'Ubuntu')
-  T 'clean trims' ((Clean '  x  ') -eq 'x')
-  T 'os build parse' ((Get-Build).build -ge 0)
-  T 'distro parse helper exists' ($null -ne (Get-Command Get-Distros))
-  T 'package list has apt core' ((Get-Content $env:ANYRUN_SELF -Raw) -match 'ca-certificates curl wget')
-  T 'markers present' (((Get-Content $env:ANYRUN_SELF -Raw).IndexOf('#PSSTART') -ge 0) -and ((Get-Content $env:ANYRUN_SELF -Raw).IndexOf('#PSEND') -ge 0))
-  T 'app path helper runs' ($null -eq (Get-AppPath) -or (Get-AppPath) -ne '')
-  T 'reboot check runs' ((Get-RebootPending) -eq $true -or (Get-RebootPending) -eq $false)
-  Say ''
-  Say ('SELFTEST_TOTAL ' + $script:n + ' FAILS ' + $script:fails)
-  if ($script:fails -eq 0) { return 0 }
-  return 1
-}
-#PSEND
+if not defined CI pause
+exit /b %RC%
+B64QcGFyYW0oW3N0cmluZ10kQWN0aW9uID0gJ2luc3RhbGwnKQoKJEVycm9yQWN0aW9u
+B64QUHJlZmVyZW5jZSA9ICdDb250aW51ZScKJFByb2dyZXNzUHJlZmVyZW5jZSA9ICdT
+B64QaWxlbnRseUNvbnRpbnVlJwokc2NyaXB0OlJlYm9vdCA9ICRmYWxzZQokc2NyaXB0
+B64QOkRpc3RybyA9ICcnCiRzY3JpcHQ6VGVzdENvdW50ID0gMAokc2NyaXB0OlRlc3RG
+B64QYWlscyA9IDAKCmZ1bmN0aW9uIFNheShbc3RyaW5nXSRtKSB7IFdyaXRlLUhvc3Qg
+B64QJG0gfQpmdW5jdGlvbiBTdGVwKFtzdHJpbmddJG0pIHsgV3JpdGUtSG9zdCAnJzsg
+B64QV3JpdGUtSG9zdCAoJz09PSAnICsgJG0pIH0KZnVuY3Rpb24gT2soW3N0cmluZ10k
+B64QbSkgeyBXcml0ZS1Ib3N0ICgnICBbT0tdICAgICcgKyAkbSkgfQpmdW5jdGlvbiBX
+B64QYXJuKFtzdHJpbmddJG0pIHsgV3JpdGUtSG9zdCAoJyAgWyEhXSAgICAnICsgJG0p
+B64QIH0KZnVuY3Rpb24gRmFpbChbc3RyaW5nXSRtKSB7IFdyaXRlLUhvc3QgKCcgIFtG
+B64QQUlMXSAgJyArICRtKSB9CmZ1bmN0aW9uIEluZm8oW3N0cmluZ10kbSkgeyBXcml0
+B64QZS1Ib3N0ICgnICAgICAgICAgICcgKyAkbSkgfQoKZnVuY3Rpb24gQ2xlYW4oW3N0
+B64QcmluZ10kcykgewogIGlmICgkbnVsbCAtZXEgJHMpIHsgcmV0dXJuICcnIH0KICBy
+B64QZXR1cm4gKCgkcyAtcmVwbGFjZSBbY2hhcl0wLCAnJykgLXJlcGxhY2UgImByIiwg
+B64QJycpLlRyaW0oKQp9CgpmdW5jdGlvbiBSdW4oW3N0cmluZ10kZXhlLCBbc3RyaW5n
+B64QW11dJGEsIFtpbnRdJHRpbWVvdXRTZWMpIHsKICBpZiAoLW5vdCAkdGltZW91dFNl
+B64QYykgeyAkdGltZW91dFNlYyA9IDkwMCB9CiAgJG91dEZpbGUgPSBKb2luLVBhdGgg
+B64QJGVudjpURU1QICdhbnlydW4tb3V0LnR4dCcKICAkZXJyRmlsZSA9IEpvaW4tUGF0
+B64QaCAkZW52OlRFTVAgJ2FueXJ1bi1lcnIudHh0JwogIHRyeSB7CiAgICAkcCA9IFN0
+B64QYXJ0LVByb2Nlc3MgLUZpbGVQYXRoICRleGUgLUFyZ3VtZW50TGlzdCAkYSAtTm9O
+B64QZXdXaW5kb3cgLVBhc3NUaHJ1IC1SZWRpcmVjdFN0YW5kYXJkT3V0cHV0ICRvdXRG
+B64QaWxlIC1SZWRpcmVjdFN0YW5kYXJkRXJyb3IgJGVyckZpbGUKICAgIGlmICgtbm90
+B64QICRwLldhaXRGb3JFeGl0KCR0aW1lb3V0U2VjICogMTAwMCkpIHsKICAgICAgdHJ5
+B64QIHsgJHAuS2lsbCgpIH0gY2F0Y2ggeyB9CiAgICAgIHJldHVybiBAeyBjb2RlID0g
+B64QMTI0OyBvdXQgPSAoJ3RpbWVkIG91dCBhZnRlciAnICsgJHRpbWVvdXRTZWMgKyAn
+B64QIHNlY29uZHMnKSB9CiAgICB9CiAgICAkY29kZSA9ICRwLkV4aXRDb2RlCiAgICAk
+B64Qb3V0ID0gJycKICAgIGlmIChUZXN0LVBhdGggJG91dEZpbGUpIHsgJG91dCArPSBD
+B64QbGVhbiAoR2V0LUNvbnRlbnQgJG91dEZpbGUgLVJhdyAtRXJyb3JBY3Rpb24gU2ls
+B64QZW50bHlDb250aW51ZSkgfQogICAgaWYgKFRlc3QtUGF0aCAkZXJyRmlsZSkgeyAk
+B64Qb3V0ICs9ICJgbiIgKyAoQ2xlYW4gKEdldC1Db250ZW50ICRlcnJGaWxlIC1SYXcg
+B64QLUVycm9yQWN0aW9uIFNpbGVudGx5Q29udGludWUpKSB9CiAgICByZXR1cm4gQHsg
+B64QY29kZSA9ICRjb2RlOyBvdXQgPSAkb3V0LlRyaW0oKSB9CiAgfSBjYXRjaCB7CiAg
+B64QICByZXR1cm4gQHsgY29kZSA9IDEyNzsgb3V0ID0gKENsZWFuICRfLkV4Y2VwdGlv
+B64Qbi5NZXNzYWdlKSB9CiAgfQp9CgpmdW5jdGlvbiBHZXQtQnVpbGQgewogIHRyeSB7
+B64QCiAgICAkdiA9IEdldC1JdGVtUHJvcGVydHkgJ0hLTE06XFNPRlRXQVJFXE1pY3Jv
+B64Qc29mdFxXaW5kb3dzIE5UXEN1cnJlbnRWZXJzaW9uJyAtRXJyb3JBY3Rpb24gU3Rv
+B64QcAogICAgcmV0dXJuIEB7IGNhcHRpb24gPSBbc3RyaW5nXSR2LlByb2R1Y3ROYW1l
+B64QOyBidWlsZCA9IFtpbnRdJHYuQ3VycmVudEJ1aWxkTnVtYmVyIH0KICB9IGNhdGNo
+B64QIHsKICAgIHJldHVybiBAeyBjYXB0aW9uID0gJ3Vua25vd24nOyBidWlsZCA9IDAg
+B64QfQogIH0KfQoKZnVuY3Rpb24gR2V0LUZlYXR1cmVTdGF0ZShbc3RyaW5nXSRuKSB7
+B64QCiAgdHJ5IHsKICAgICRmID0gR2V0LVdpbmRvd3NPcHRpb25hbEZlYXR1cmUgLU9u
+B64QbGluZSAtRmVhdHVyZU5hbWUgJG4gLUVycm9yQWN0aW9uIFN0b3AKICAgIHJldHVy
+B64QbiBbc3RyaW5nXSRmLlN0YXRlCiAgfSBjYXRjaCB7IHJldHVybiAndW5rbm93bicg
+B64QfQp9CgpmdW5jdGlvbiBHZXQtRGlzdHJvcyB7CiAgJHIgPSBSdW4gJ3dzbC5leGUn
+B64QIEAoJy1sJywgJy1xJykgNjAKICBpZiAoJHIuY29kZSAtbmUgMCkgeyByZXR1cm4g
+B64QQCgpIH0KICAkbmFtZXMgPSBAKCkKICBmb3JlYWNoICgkbCBpbiAoKENsZWFuICRy
+B64QLm91dCkgLXNwbGl0ICJgbiIpKSB7CiAgICAkdCA9ICRsLlRyaW0oKQogICAgaWYg
+B64QKCR0IC1uZSAnJyAtYW5kICR0IC1ub3RtYXRjaCAnV2luZG93cyBTdWJzeXN0ZW18
+B64QQ29weXJpZ2h0fGh0dHBzPzovLycpIHsgJG5hbWVzICs9ICR0IH0KICB9CiAgcmV0
+B64QdXJuICRuYW1lcwp9CgpmdW5jdGlvbiBUZXN0LVdzbFByZXNlbnQgewogICRyID0g
+B64QUnVuICd3c2wuZXhlJyBAKCctLXN0YXR1cycpIDYwCiAgcmV0dXJuICgkci5jb2Rl
+B64QIC1lcSAwKQp9CgpmdW5jdGlvbiBHZXQtVmlydHVhbGl6YXRpb24gewogICRoID0g
+B64QJ3Vua25vd24nCiAgJGZ3ID0gJ3Vua25vd24nCiAgdHJ5IHsgaWYgKChHZXQtQ2lt
+B64QSW5zdGFuY2UgV2luMzJfQ29tcHV0ZXJTeXN0ZW0gLUVycm9yQWN0aW9uIFN0b3Ap
+B64QLkh5cGVydmlzb3JQcmVzZW50KSB7ICRoID0gJ29uJyB9IGVsc2UgeyAkaCA9ICdv
+B64QZmYnIH0gfSBjYXRjaCB7IH0KICB0cnkgewogICAgJGNwdSA9IEdldC1DaW1JbnN0
+B64QYW5jZSBXaW4zMl9Qcm9jZXNzb3IgLUVycm9yQWN0aW9uIFN0b3AgfCBTZWxlY3Qt
+B64QT2JqZWN0IC1GaXJzdCAxCiAgICBpZiAoJGNwdS5WaXJ0dWFsaXphdGlvbkZpcm13
+B64QYXJlRW5hYmxlZCAtZXEgJHRydWUpIHsgJGZ3ID0gJ29uJyB9IGVsc2VpZiAoJGNw
+B64QdS5WaXJ0dWFsaXphdGlvbkZpcm13YXJlRW5hYmxlZCAtZXEgJGZhbHNlKSB7ICRm
+B64QdyA9ICdvZmYnIH0KICB9IGNhdGNoIHsgfQogIHJldHVybiBAeyBoeXBlcnZpc29y
+B64QID0gJGg7IGZpcm13YXJlID0gJGZ3IH0KfQoKZnVuY3Rpb24gVGVzdC1OZXQgewog
+B64QIHRyeSB7CiAgICAkbnVsbCA9IEludm9rZS1XZWJSZXF1ZXN0IC1VcmkgJ2h0dHBz
+B64QOi8vYWthLm1zL3dzbHN0b3JlJyAtVXNlQmFzaWNQYXJzaW5nIC1NZXRob2QgSGVh
+B64QZCAtVGltZW91dFNlYyAyNSAtRXJyb3JBY3Rpb24gU3RvcAogICAgcmV0dXJuICR0
+B64QcnVlCiAgfSBjYXRjaCB7CiAgICBpZiAoJF8uRXhjZXB0aW9uLlJlc3BvbnNlKSB7
+B64QIHJldHVybiAkdHJ1ZSB9CiAgICByZXR1cm4gJGZhbHNlCiAgfQp9CgpmdW5jdGlv
+B64QbiBUZXN0LVJlYm9vdFBlbmRpbmcgewogICRhID0gVGVzdC1QYXRoICdIS0xNOlxT
+B64QT0ZUV0FSRVxNaWNyb3NvZnRcV2luZG93c1xDdXJyZW50VmVyc2lvblxDb21wb25l
+B64QbnQgQmFzZWQgU2VydmljaW5nXFJlYm9vdFBlbmRpbmcnCiAgJGIgPSBUZXN0LVBh
+B64QdGggJ0hLTE06XFNPRlRXQVJFXE1pY3Jvc29mdFxXaW5kb3dzXEN1cnJlbnRWZXJz
+B64QaW9uXFdpbmRvd3NVcGRhdGVcQXV0byBVcGRhdGVcUmVib290UmVxdWlyZWQnCiAg
+B64QcmV0dXJuICgkYSAtb3IgJGIpCn0KCmZ1bmN0aW9uIFRlc3QtQWRtaW4gewogIHRy
+B64QeSB7CiAgICByZXR1cm4gKFtTZWN1cml0eS5QcmluY2lwYWwuV2luZG93c1ByaW5j
+B64QaXBhbF1bU2VjdXJpdHkuUHJpbmNpcGFsLldpbmRvd3NJZGVudGl0eV06OkdldEN1
+B64QcnJlbnQoKSkuSXNJblJvbGUoW1NlY3VyaXR5LlByaW5jaXBhbC5XaW5kb3dzQnVp
+B64QbHRJblJvbGVdOjpBZG1pbmlzdHJhdG9yKQogIH0gY2F0Y2ggeyByZXR1cm4gJGZh
+B64QbHNlIH0KfQoKZnVuY3Rpb24gR2V0LUFwcFBhdGggewogICRjID0gQCgKICAgIChK
+B64Qb2luLVBhdGggJGVudjpMT0NBTEFQUERBVEEgJ1Byb2dyYW1zXEFueVJ1blxBbnlS
+B64QdW4uZXhlJyksCiAgICAoSm9pbi1QYXRoICRlbnY6UHJvZ3JhbUZpbGVzICdBbnlS
+B64QdW5cQW55UnVuLmV4ZScpCiAgKQogIGZvcmVhY2ggKCRwIGluICRjKSB7IGlmICgk
+B64QcCAtYW5kIChUZXN0LVBhdGggJHApKSB7IHJldHVybiAkcCB9IH0KICAka2V5cyA9
+B64QIEAoCiAgICAnSEtMTTpcU09GVFdBUkVcTWljcm9zb2Z0XFdpbmRvd3NcQ3VycmVu
+B64QdFZlcnNpb25cVW5pbnN0YWxsXConLAogICAgJ0hLTE06XFNPRlRXQVJFXFdPVzY0
+B64QMzJOb2RlXE1pY3Jvc29mdFxXaW5kb3dzXEN1cnJlbnRWZXJzaW9uXFVuaW5zdGFs
+B64QbFwqJywKICAgICdIS0NVOlxTT0ZUV0FSRVxNaWNyb3NvZnRcV2luZG93c1xDdXJy
+B64QZW50VmVyc2lvblxVbmluc3RhbGxcKicKICApCiAgZm9yZWFjaCAoJGsgaW4gJGtl
+B64QeXMpIHsKICAgIHRyeSB7CiAgICAgICRlID0gR2V0LUl0ZW1Qcm9wZXJ0eSAkayAt
+B64QRXJyb3JBY3Rpb24gU2lsZW50bHlDb250aW51ZSB8IFdoZXJlLU9iamVjdCB7ICRf
+B64QLkRpc3BsYXlOYW1lIC1saWtlICdBbnlSdW4qJyB9IHwgU2VsZWN0LU9iamVjdCAt
+B64QRmlyc3QgMQogICAgICBpZiAoJGUpIHsgcmV0dXJuICgnaW5zdGFsbGVkOiAnICsg
+B64QJGUuRGlzcGxheU5hbWUpIH0KICAgIH0gY2F0Y2ggeyB9CiAgfQogIHJldHVybiAk
+B64QbnVsbAp9CgpmdW5jdGlvbiBGaW5kLUFwcFNldHVwIHsKICAkZGlycyA9IEAoKQog
+B64QIGlmICgkZW52OkFOWVJVTl9TRUxGKSB7ICRkaXJzICs9IChTcGxpdC1QYXRoIC1Q
+B64QYXJlbnQgJGVudjpBTllSVU5fU0VMRikgfQogIGlmICgkZW52OlVTRVJQUk9GSUxF
+B64QKSB7ICRkaXJzICs9IChKb2luLVBhdGggJGVudjpVU0VSUFJPRklMRSAnRG93bmxv
+B64QYWRzJykgfQogIGZvcmVhY2ggKCRkIGluICRkaXJzKSB7CiAgICBpZiAoJGQgLWFu
+B64QZCAoVGVzdC1QYXRoICRkKSkgewogICAgICAkZiA9IEdldC1DaGlsZEl0ZW0gLUxp
+B64QdGVyYWxQYXRoICRkIC1GaWx0ZXIgJ0FueVJ1bi1TZXR1cCouZXhlJyAtRXJyb3JB
+B64QY3Rpb24gU2lsZW50bHlDb250aW51ZSB8IFNvcnQtT2JqZWN0IExhc3RXcml0ZVRp
+B64QbWUgLURlc2NlbmRpbmcgfCBTZWxlY3QtT2JqZWN0IC1GaXJzdCAxCiAgICAgIGlm
+B64QICgkZikgeyByZXR1cm4gJGYuRnVsbE5hbWUgfQogICAgfQogIH0KICByZXR1cm4g
+B64QJG51bGwKfQoKZnVuY3Rpb24gU2hvdy1Qcm9iZSB7CiAgJG9zID0gR2V0LUJ1aWxk
+B64QCiAgJHZpcnQgPSBHZXQtVmlydHVhbGl6YXRpb24KICAkZmVhdExpbnV4ID0gR2V0
+B64QLUZlYXR1cmVTdGF0ZSAnTWljcm9zb2Z0LVdpbmRvd3MtU3Vic3lzdGVtLUxpbnV4
+B64QJwogICRmZWF0Vm1wID0gR2V0LUZlYXR1cmVTdGF0ZSAnVmlydHVhbE1hY2hpbmVQ
+B64QbGF0Zm9ybScKICAkZGlzdHJvcyA9IEdldC1EaXN0cm9zCiAgJGFwcCA9IEdldC1B
+B64QcHBQYXRoCiAgJGFkbWluID0gVGVzdC1BZG1pbgogICRuZXQgPSBUZXN0LU5ldAog
+B64QICRhcmNoID0gJGVudjpQUk9DRVNTT1JfQVJDSElURUNUVVJFCiAgaWYgKC1ub3Qg
+B64QJGFyY2gpIHsgJGFyY2ggPSAndW5rbm93bicgfQogICRpczY0ID0gKCRhcmNoIC1l
+B64QcSAnQU1ENjQnIC1vciAkYXJjaCAtZXEgJ0FSTTY0JykKICAkb3NPayA9ICgkb3Mu
+B64QYnVpbGQgLWdlIDE5MDQxKQoKICBTYXkgKCdDSEVDS19PUyAgICAgICAgICAgJyAr
+B64QICRvcy5jYXB0aW9uICsgJyBidWlsZCAnICsgJG9zLmJ1aWxkKQogIFNheSAoJ0NI
+B64QRUNLX0FSQ0ggICAgICAgICAnICsgJGFyY2gpCiAgU2F5ICgnQ0hFQ0tfQURNSU4g
+B64QICAgICAgICcgKyAkKGlmICgkYWRtaW4pIHsgJ3llcycgfSBlbHNlIHsgJ25vJyB9
+B64QKSkKICBTYXkgKCdDSEVDS19JTlRFUk5FVCAgICAgJyArICQoaWYgKCRuZXQpIHsg
+B64QJ29rJyB9IGVsc2UgeyAnbm8gaW50ZXJuZXQnIH0pKQogIFNheSAoJ0NIRUNLX1ZJ
+B64QUlQgICAgICAgICBoeXBlcnZpc29yPScgKyAkdmlydC5oeXBlcnZpc29yICsgJyBm
+B64QaXJtd2FyZT0nICsgJHZpcnQuZmlybXdhcmUpCiAgU2F5ICgnQ0hFQ0tfRkVBVFVS
+B64QRV9XU0wgICcgKyAkZmVhdExpbnV4KQogIFNheSAoJ0NIRUNLX0ZFQVRVUkVfVk1Q
+B64QICAnICsgJGZlYXRWbXApCiAgU2F5ICgnQ0hFQ0tfV1NMX1NUQVRVUyAgICcgKyAk
+B64QKGlmIChUZXN0LVdzbFByZXNlbnQpIHsgJ3ByZXNlbnQnIH0gZWxzZSB7ICdhYnNl
+B64QbnQnIH0pKQogIFNheSAoJ0NIRUNLX0RJU1RST1MgICAgICAnICsgJChpZiAoJGRp
+B64Qc3Ryb3MuQ291bnQgLWd0IDApIHsgKCRkaXN0cm9zIC1qb2luICcsICcpIH0gZWxz
+B64QZSB7ICdub25lJyB9KSkKICBTYXkgKCdDSEVDS19BUFAgICAgICAgICAgJyArICQo
+B64QaWYgKCRhcHApIHsgJGFwcCB9IGVsc2UgeyAnbm90IGluc3RhbGxlZCcgfSkpCiAg
+B64QU2F5ICgnQ0hFQ0tfUkVCT09UICAgICAgICcgKyAkKGlmIChUZXN0LVJlYm9vdFBl
+B64QbmRpbmcpIHsgJ3BlbmRpbmcnIH0gZWxzZSB7ICdub25lJyB9KSkKICBTYXkgKCdD
+B64QSEVDS19PU19TVVBQT1JURUQgJyArICQoaWYgKCRvc09rKSB7ICd5ZXMnIH0gZWxz
+B64QZSB7ICdubycgfSkpCgogICRibG9ja2VkID0gQCgpCiAgaWYgKC1ub3QgJG9zT2sp
+B64QIHsgJGJsb2NrZWQgKz0gJ1dpbmRvd3MgaXMgb2xkZXIgdGhhbiBXaW5kb3dzIDEw
+B64QIDIwMDQnIH0KICBpZiAoLW5vdCAkaXM2NCkgeyAkYmxvY2tlZCArPSAnNjQtYml0
+B64QIFdpbmRvd3MgaXMgbmVlZGVkJyB9CiAgaWYgKC1ub3QgJG5ldCkgeyAkYmxvY2tl
+B64QZCArPSAnbm8gaW50ZXJuZXQnIH0KICBpZiAoJHZpcnQuZmlybXdhcmUgLWVxICdv
+B64QZmYnIC1hbmQgJHZpcnQuaHlwZXJ2aXNvciAtZXEgJ29mZicpIHsgJGJsb2NrZWQg
+B64QKz0gJ3ZpcnR1YWxpemF0aW9uIGlzIG9mZiBpbiBCSU9TJyB9CgogIGlmICgkYmxv
+B64QY2tlZC5Db3VudCAtZXEgMCkgewogICAgU2F5ICdSRVNVTFQgICAgICAgICAgICAg
+B64QT0snCiAgICByZXR1cm4gMAogIH0KICBTYXkgKCdSRVNVTFQgICAgICAgICAgICAg
+B64QQkxPQ0tFRDogJyArICgkYmxvY2tlZCAtam9pbiAnOyAnKSkKICByZXR1cm4gMgp9
+B64QCgpmdW5jdGlvbiBTaG93LVJlYm9vdE9mZmVyIHsKICBTYXkgJycKICBTYXkgJyAg
+B64QUmVzdGFydCBrYXJvLCBwaGlyIHlhaGkgZmlsZSBkb2JhcmEgZG91YmxlLWNsaWNr
+B64QIGthcm8uJwogIFNheSAnICBSZXN0YXJ0IGtlIGJhYWQgc2V0dXAgd2FoaW4gc2Ug
+B64QYWFnZSBiYWRoZWdhLiBKbyBobyBjaHVrYSBoYWkgd28gZG9iYXJhIG5haGkgaG9n
+B64QYS4nCiAgU2F5ICcnCiAgaWYgKC1ub3QgJGVudjpDSSAtYW5kIFtFbnZpcm9ubWVu
+B64QdF06OlVzZXJJbnRlcmFjdGl2ZSkgewogICAgJGFucyA9IFJlYWQtSG9zdCAnICBB
+B64QYmhpIHJlc3RhcnQga2FydW4/IChZL04pJwogICAgaWYgKCRhbnMgLW1hdGNoICde
+B64QW1l5XScpIHsKICAgICAgU2F5ICcgIFBDIDYwIHNlY29uZCBtZWluIHJlc3RhcnQg
+B64QaG9nYS4gUmVzdGFydCBrZSBiYWFkIEFueVJ1bi1TZXR1cC5iYXQgZG9iYXJhIGto
+B64Qb2xvLicKICAgICAgJG51bGwgPSBSdW4gJ3NodXRkb3duLmV4ZScgQCgnL3InLCAn
+B64QL3QnLCAnNjAnLCAnL2MnLCAnQW55UnVuIHNldHVwOiByZXN0YXJ0IGtlIGJhYWQg
+B64QQW55UnVuLVNldHVwLmJhdCBkb2JhcmEga2hvbG8uJykgNjAKICAgIH0gZWxzZSB7
+B64QCiAgICAgIFNheSAnICBUaGVlayBoYWkuIEphYiByZWFkeSBobywgUEMgcmVzdGFy
+B64QdCBrYXJrZSBmaWxlIGRvYmFyYSBraG9sby4nCiAgICB9CiAgfQogIHJldHVybiAw
+B64QCn0KCmZ1bmN0aW9uIEludm9rZS1JbnN0YWxsIHsKICBTYXkgJycKICBTYXkgJyAg
+B64QPT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09Jwog
+B64QIFNheSAnICAgQW55UnVuIFNldHVwJwogIFNheSAnICAgV2luZG93cywgTGludXgg
+B64QYXVyIEFuZHJvaWQgcHJvZ3JhbXMgLSBlayBQQyBwYXInCiAgU2F5ICcgID09PT09
+B64QPT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PScKICBTYXkg
+B64QJycKICBTYXkgJyAgUGVobGUgUEMgY2hlY2sga2FyIHJhaGEgaG9vbi4nCgogICRv
+B64QcyA9IEdldC1CdWlsZAogICR2aXJ0ID0gR2V0LVZpcnR1YWxpemF0aW9uCiAgJGFy
+B64QY2ggPSAkZW52OlBST0NFU1NPUl9BUkNISVRFQ1RVUkUKCiAgaWYgKC1ub3QgKFRl
+B64Qc3QtQWRtaW4pKSB7CiAgICBGYWlsICdBZG1pbmlzdHJhdG9yIHJpZ2h0cyBuYWhp
+B64QIG1pbGUuIEZpbGUgcGFyIHJpZ2h0LWNsaWNrIGthcmtlICJSdW4gYXMgYWRtaW5p
+B64Qc3RyYXRvciIgY2h1bm8uJwogICAgcmV0dXJuIDMKICB9CiAgaWYgKCRvcy5idWls
+B64QZCAtbHQgMTkwNDEpIHsKICAgIEZhaWwgKCdZZSBXaW5kb3dzIHB1cmFuYSBoYWkg
+B64QKGJ1aWxkICcgKyAkb3MuYnVpbGQgKyAnKS4gV2luZG93cyAxMCB2ZXJzaW9uIDIw
+B64QMDQgeWEgbmF5YSBjaGFoaXllLicpCiAgICByZXR1cm4gMwogIH0KICBpZiAoJGFy
+B64QY2ggLW5lICdBTUQ2NCcgLWFuZCAkYXJjaCAtbmUgJ0FSTTY0JykgewogICAgRmFp
+B64QbCAnNjQtYml0IFdpbmRvd3MgY2hhaGl5ZS4nCiAgICByZXR1cm4gMwogIH0KICBp
+B64QZiAoLW5vdCAoVGVzdC1OZXQpKSB7CiAgICBGYWlsICdJbnRlcm5ldCBuYWhpIG1p
+B64QbCByYWhhLiBXaS1GaSB5YSBob3RzcG90IHNlIGpvZG8sIHBoaXIgZmlsZSBkb2Jh
+B64QcmEga2hvbG8uJwogICAgcmV0dXJuIDMKICB9CiAgaWYgKCR2aXJ0LmZpcm13YXJl
+B64QIC1lcSAnb2ZmJyAtYW5kICR2aXJ0Lmh5cGVydmlzb3IgLWVxICdvZmYnKSB7CiAg
+B64QICBGYWlsICdQQyBtZWluIHZpcnR1YWxpemF0aW9uIChWVC14KSBiYW5kIGhhaS4g
+B64QQklPUyBtZWluICJJbnRlbCBWaXJ0dWFsaXphdGlvbiBUZWNobm9sb2d5IiBvbiBr
+B64QYXJrZSBmaWxlIGRvYmFyYSBraG9sby4nCiAgICByZXR1cm4gMwogIH0KICBPayAn
+B64QUEMgY2hlY2sgcGFzczogV2luZG93cywgNjQtYml0LCBhZG1pbiwgaW50ZXJuZXQg
+B64QLSBzYWIgdGhlZWsuJwoKICBTdGVwICdTdGVwIDEgb2YgNCAtIFdpbmRvd3MgTGlu
+B64QdXggc3VwcG9ydCAoV1NMIDIpJwogICRmZWF0TGludXggPSBHZXQtRmVhdHVyZVN0
+B64QYXRlICdNaWNyb3NvZnQtV2luZG93cy1TdWJzeXN0ZW0tTGludXgnCiAgJGZlYXRW
+B64QbXAgPSBHZXQtRmVhdHVyZVN0YXRlICdWaXJ0dWFsTWFjaGluZVBsYXRmb3JtJwog
+B64QIEluZm8gKCdMaW51eCBzdWJzeXN0ZW06ICcgKyAkZmVhdExpbnV4ICsgJyAgIFZp
+B64QcnR1YWwgTWFjaGluZSBQbGF0Zm9ybTogJyArICRmZWF0Vm1wKQoKICBpZiAoJGZl
+B64QYXRMaW51eCAtbmUgJ0VuYWJsZWQnIC1vciAkZmVhdFZtcCAtbmUgJ0VuYWJsZWQn
+B64QKSB7CiAgICBJbmZvICdXaW5kb3dzIGZlYXR1cmVzIG9uIGthciByYWhhIGhvb24u
+B64QIDEtMyBtaW51dGUgbGFnZW5nZSwgd2luZG93IGJhbmQgbWF0IGthcm5hLicKICAg
+B64QIGlmICgkZmVhdExpbnV4IC1uZSAnRW5hYmxlZCcpIHsKICAgICAgJHIgPSBSdW4g
+B64QJ2Rpc20uZXhlJyBAKCcvb25saW5lJywgJy9lbmFibGUtZmVhdHVyZScsICcvZmVh
+B64QdHVyZW5hbWU6TWljcm9zb2Z0LVdpbmRvd3MtU3Vic3lzdGVtLUxpbnV4JywgJy9h
+B64QbGwnLCAnL25vcmVzdGFydCcpIDkwMAogICAgICBpZiAoJHIuY29kZSAtbmUgMCAt
+B64QYW5kICRyLmNvZGUgLW5lIDMwMTApIHsgRmFpbCAoJ0xpbnV4IHN1YnN5c3RlbSBv
+B64QbiBuYWhpIGhvIHBheWEuIFdpbmRvd3MgbmUga2FoYTogJyArICRyLm91dCk7IHJl
+B64QdHVybiA0IH0KICAgIH0KICAgIGlmICgkZmVhdFZtcCAtbmUgJ0VuYWJsZWQnKSB7
+B64QCiAgICAgICRyID0gUnVuICdkaXNtLmV4ZScgQCgnL29ubGluZScsICcvZW5hYmxl
+B64QLWZlYXR1cmUnLCAnL2ZlYXR1cmVuYW1lOlZpcnR1YWxNYWNoaW5lUGxhdGZvcm0n
+B64QLCAnL2FsbCcsICcvbm9yZXN0YXJ0JykgOTAwCiAgICAgIGlmICgkci5jb2RlIC1u
+B64QZSAwIC1hbmQgJHIuY29kZSAtbmUgMzAxMCkgeyBGYWlsICgnVmlydHVhbCBNYWNo
+B64QaW5lIFBsYXRmb3JtIG9uIG5haGkgaG8gcGF5YS4gV2luZG93cyBuZSBrYWhhOiAn
+B64QICsgJHIub3V0KTsgcmV0dXJuIDQgfQogICAgfQogICAgJHNjcmlwdDpSZWJvb3Qg
+B64QPSAkdHJ1ZQogICAgT2sgJ1dpbmRvd3MgZmVhdHVyZXMgb24gaG8gZ2F5ZS4nCiAg
+B64QfSBlbHNlIHsKICAgIE9rICdXaW5kb3dzIExpbnV4IHN1cHBvcnQgcGVobGUgc2Ug
+B64Qb24gaGFpIC0gc2tpcC4nCiAgfQoKICBTdGVwICdTdGVwIDIgb2YgNCAtIExpbnV4
+B64QIGVuZ2luZSAoV1NMIDIpJwogIGlmICgkc2NyaXB0OlJlYm9vdCkgewogICAgV2Fy
+B64QbiAnRWsgcmVzdGFydCBjaGFoaXllLCBpc2xpeWUgTGludXggZW5naW5lIGFiaGkg
+B64QaW5zdGFsbCBuYWhpIGthciBzYWt0YS4nCiAgICBJbmZvICdSZXN0YXJ0IGtlIGJh
+B64QYWQgeWFoaSBmaWxlIGRvYmFyYSBraG9sbyAtIHlhaGluIHNlIGFhZ2UgYmFkaGVn
+B64QYS4nCiAgICByZXR1cm4gKFNob3ctUmVib290T2ZmZXIpCiAgfQogIGlmIChUZXN0
+B64QLVdzbFByZXNlbnQpIHsgT2sgJ1dTTCBwZWhsZSBzZSBpbnN0YWxsZWQgaGFpLicg
+B64QfSBlbHNlIHsgSW5mbyAnV1NMIGluc3RhbGwga2FyIHJhaGEgaG9vbi4uLicgfQog
+B64QICRyID0gUnVuICd3c2wuZXhlJyBAKCctLXVwZGF0ZScpIDEyMDAKICBpZiAoJHIu
+B64QY29kZSAtbmUgMCkgewogICAgSW5mbyAnTm9ybWFsIHVwZGF0ZSBuYWhpIGNoYWxh
+B64QLCBvbmxpbmUgZG93bmxvYWQgc2UgdHJ5IGthciByYWhhIGhvb24uLi4nCiAgICAk
+B64QciA9IFJ1biAnd3NsLmV4ZScgQCgnLS11cGRhdGUnLCAnLS13ZWItZG93bmxvYWQn
+B64QKSAxODAwCiAgfQogIGlmICgkci5jb2RlIC1uZSAwKSB7IFdhcm4gKCdXU0wgdXBk
+B64QYXRlIG5haGkgaHVhOiAnICsgJHIub3V0KSB9IGVsc2UgeyBPayAnV1NMIGVuZ2lu
+B64QZSByZWFkeS4nIH0KICAkciA9IFJ1biAnd3NsLmV4ZScgQCgnLS1zZXQtZGVmYXVs
+B64QdC12ZXJzaW9uJywgJzInKSAxMjAKICBpZiAoJHIuY29kZSAtZXEgMCkgeyBPayAn
+B64QV1NMIDIgZGVmYXVsdCBzZXQuJyB9IGVsc2UgeyBXYXJuICgnV1NMIDIgZGVmYXVs
+B64QdCBzZXQgbmFoaSBodWE6ICcgKyAkci5vdXQpIH0KCiAgU3RlcCAnU3RlcCAzIG9m
+B64QIDQgLSBMaW51eCBkaXN0cmlidXRpb24nCiAgJGRpc3Ryb3MgPSBHZXQtRGlzdHJv
+B64QcwogIGlmICgkZGlzdHJvcy5Db3VudCAtZ3QgMCkgewogICAgJHNjcmlwdDpEaXN0
+B64Qcm8gPSAkZGlzdHJvc1swXQogICAgT2sgKCdQZWhsZSBzZSBlayBMaW51eCBpbnN0
+B64QYWxsZWQgaGFpOiAnICsgJHNjcmlwdDpEaXN0cm8gKyAnIC0gdXNpIGtvIHVzZSBr
+B64QYXJ1bmdhLicpCiAgfSBlbHNlIHsKICAgIEluZm8gJ1VidW50dSBpbnN0YWxsIGth
+B64QciByYWhhIGhvb24gKGRvd25sb2FkIDQwMC04MDAgTUIpLiBUaG9kYSB0aW1lIGxh
+B64QZ2VnYS4nCiAgICAkciA9IFJ1biAnd3NsLmV4ZScgQCgnLS1pbnN0YWxsJywgJy1k
+B64QJywgJ1VidW50dScsICctLW5vLWxhdW5jaCcpIDI0MDAKICAgIGlmICgkci5jb2Rl
+B64QIC1uZSAwKSB7CiAgICAgIEluZm8gJ1BlaGxhIHRhcmVla2EgbmFoaSBjaGFsYSwg
+B64QZG9vc3JhIHRyeSBrYXIgcmFoYSBob29uLi4uJwogICAgICAkciA9IFJ1biAnd3Ns
+B64QLmV4ZScgQCgnLS1pbnN0YWxsJywgJy1kJywgJ1VidW50dScsICctLW5vLWxhdW5j
+B64QaCcsICctLXdlYi1kb3dubG9hZCcpIDI0MDAKICAgIH0KICAgIGlmICgkci5jb2Rl
+B64QIC1uZSAwKSB7CiAgICAgIEZhaWwgKCdVYnVudHUgaW5zdGFsbCBuYWhpIGhvIHBh
+B64QeWEuIFdpbmRvd3MgbmUga2FoYTogJyArICRyLm91dCkKICAgICAgSW5mbyAnQWFn
+B64QZSBrYSB0YXJlZWthOiBNaWNyb3NvZnQgU3RvcmUga2hvbG8sICJVYnVudHUiIHNl
+B64QYXJjaCBrYXJrZSBpbnN0YWxsIGthcm8sIHBoaXIgeWFoaSBmaWxlIGRvYmFyYSBr
+B64QaG9sby4nCiAgICAgIHJldHVybiA1CiAgICB9CiAgICAkZGlzdHJvcyA9IEdldC1E
+B64QaXN0cm9zCiAgICBpZiAoJGRpc3Ryb3MuQ291bnQgLWVxIDApIHsKICAgICAgV2Fy
+B64QbiAnVWJ1bnR1IGluc3RhbGwgaHVhIHBhciBsaXN0IG1laW4gbmFoaSBkaWtoIHJh
+B64QaGEuIEVrIHJlc3RhcnQga2UgYmFhZCB5YWhpIGZpbGUgZG9iYXJhIGtob2xvLicK
+B64QICAgICAgJHNjcmlwdDpSZWJvb3QgPSAkdHJ1ZQogICAgICByZXR1cm4gKFNob3ct
+B64QUmVib290T2ZmZXIpCiAgICB9CiAgICAkc2NyaXB0OkRpc3RybyA9ICRkaXN0cm9z
+B64QWzBdCiAgICBPayAoJ0xpbnV4IHJlYWR5OiAnICsgJHNjcmlwdDpEaXN0cm8pCiAg
+B64QfQoKICBTdGVwICdTdGVwIDQgb2YgNCAtIExpbnV4IGxpYnJhcmllcyBBbnlSdW4g
+B64QbmVlZHMnCiAgSW5mbyAoJ0FuZGFyICcgKyAkc2NyaXB0OkRpc3RybyArICcgbWVp
+B64QbiBsaWJyYXJpZXMgaW5zdGFsbCBrYXIgcmFoYSBob29uLiAzLTggbWludXRlLicp
+B64QCiAgJHBrZ3MgPSAnY2EtY2VydGlmaWNhdGVzIGN1cmwgd2dldCB1bnppcCB4ei11
+B64QdGlscyBmaWxlIGxpYmM2IGxpYnN0ZGMrKzYgbGliZ2wxIGxpYmd0ay0zLTAgbGli
+B64QbnNzMyBsaWJ4MTEtNiBsaWJ4ZXh0NiBsaWJ4cmVuZGVyMSBsaWJ4Y29tcG9zaXRl
+B64QMSBsaWJ4ZGFtYWdlMSBsaWJ4cmFuZHIyIGxpYnhpNiBsaWJ4dHN0NiBsaWJnYm0x
+B64QIGxpYmRybTIgbGliYXNvdW5kMiBsaWJwdWxzZTAgZm9udHMtZGVqYXZ1LWNvcmUg
+B64QZGJ1cy14MTEgeGRnLXV0aWxzIHplbml0eSBsaWJmdXNlMiBmdXNlMycKICAkaW5u
+B64QZXIgPSAnZXhwb3J0IERFQklBTl9GUk9OVEVORD1ub25pbnRlcmFjdGl2ZTsgYXB0
+B64QLWdldCB1cGRhdGUgLXkgPi9kZXYvbnVsbCAyPiYxOyBvaz0wOyBza2lwPSIiOyBm
+B64Qb3IgcCBpbiAnICsgJHBrZ3MgKyAnOyBkbyBpZiBhcHQtZ2V0IGluc3RhbGwgLXkg
+B64QLS1uby1pbnN0YWxsLXJlY29tbWVuZHMgIiRwIiA+L2Rldi9udWxsIDI+JjE7IHRo
+B64QZW4gb2s9JCgob2srMSkpOyBlbHNlIHNraXA9IiRza2lwICRwIjsgZmk7IGRvbmU7
+B64QIGVjaG8gIkRFUFNfT0s9JG9rIjsgZWNobyAiREVQU19TS0lQPSRza2lwIjsgY29t
+B64QbWFuZCAtdiB3c2xwYXRoID4vZGV2L251bGwgMj4mMSAmJiBlY2hvICJXU0xQQVRI
+B64QPXllcyIgfHwgZWNobyAiV1NMUEFUSD1ubyInCiAgJHIgPSBSdW4gJ3dzbC5leGUn
+B64QIEAoJy1kJywgJHNjcmlwdDpEaXN0cm8sICctdScsICdyb290JywgJy0tJywgJ2Jh
+B64Qc2gnLCAnLWxjJywgJGlubmVyKSAzMDAwCiAgJHR4dCA9ICRyLm91dAogIGlmICgk
+B64QdHh0IC1tYXRjaCAnREVQU19PSz0oXGQrKScpIHsKICAgIE9rICgnTGludXggbGli
+B64QcmFyaWVzIGluc3RhbGwgaG8gZ2F5aTogJyArICRNYXRjaGVzWzFdICsgJyBwYWNr
+B64QYWdlcy4nKQogICAgaWYgKCR0eHQgLW1hdGNoICdERVBTX1NLSVA9KFteXHJcbl0q
+B64QKScpIHsKICAgICAgJHNrID0gJE1hdGNoZXNbMV0uVHJpbSgpCiAgICAgIGlmICgk
+B64Qc2sgLW5lICcnKSB7IEluZm8gKCdZZSBwYWNrYWdlcyBpcyBMaW51eCBwYXIgbmFo
+B64QaSBtaWxlIChvcHRpb25hbCBoYWluKTogJyArICRzaykgfQogICAgfQogICAgaWYg
+B64QKCR0eHQgLW1hdGNoICdXU0xQQVRIPW5vJykgeyBXYXJuICd3c2xwYXRoIG5haGkg
+B64QbWlsYSAtIExpbnV4IHByb2dyYW1zIHNoYXlhZCBuYSBjaGFsZWluLicgfQogIH0g
+B64QZWxzZSB7CiAgICBGYWlsICdMaW51eCBsaWJyYXJpZXMgaW5zdGFsbCBuYWhpIGhv
+B64QIHBheWkuJwogICAgSW5mbyAoJ0xpbnV4IG5lIGthaGE6ICcgKyAkdHh0KQogICAg
+B64QSW5mbyAnSW50ZXJuZXQgY2hlY2sga2FybyBhdXIgeWFoaSBmaWxlIGRvYmFyYSBr
+B64QaG9sby4gSm8gaG8gY2h1a2EgaGFpIHdvIGRvYmFyYSBuYWhpIGhvZ2EuJwogICAg
+B64QcmV0dXJuIDYKICB9CgogIFN0ZXAgJ0FueVJ1biBhcHAnCiAgJGFwcCA9IEdldC1B
+B64QcHBQYXRoCiAgaWYgKCRhcHApIHsKICAgIE9rICgnQW55UnVuIHBlaGxlIHNlIGlu
+B64Qc3RhbGxlZCBoYWk6ICcgKyAkYXBwKQogIH0gZWxzZSB7CiAgICAkc2V0dXAgPSBG
+B64QaW5kLUFwcFNldHVwCiAgICBpZiAoJHNldHVwKSB7CiAgICAgIEluZm8gKCdTZXR1
+B64QcCBmaWxlIG1pbCBnYXlpOiAnICsgJHNldHVwKQogICAgICBJbmZvICdBbnlSdW4g
+B64QaW5zdGFsbCBrYXIgcmFoYSBob29uLi4uJwogICAgICB0cnkgewogICAgICAgICRw
+B64QID0gU3RhcnQtUHJvY2VzcyAtRmlsZVBhdGggJHNldHVwIC1Bcmd1bWVudExpc3Qg
+B64QJy9TJyAtUGFzc1RocnUgLVdhaXQKICAgICAgICBTdGFydC1TbGVlcCAtU2Vjb25k
+B64QcyA1CiAgICAgICAgJGFwcCA9IEdldC1BcHBQYXRoCiAgICAgICAgaWYgKCRhcHAp
+B64QIHsgT2sgKCdBbnlSdW4gaW5zdGFsbCBobyBnYXlhOiAnICsgJGFwcCkgfSBlbHNl
+B64QIHsgV2FybiAoJ0FueVJ1biBzZXR1cCBjaGFsYSBwYXIgYXBwIG5haGkgbWlsYS4g
+B64QRXhpdCBjb2RlOiAnICsgJHAuRXhpdENvZGUpIH0KICAgICAgfSBjYXRjaCB7CiAg
+B64QICAgICAgV2FybiAoJ0FueVJ1biBzZXR1cCBuYWhpIGNoYWxhOiAnICsgJF8uRXhj
+B64QZXB0aW9uLk1lc3NhZ2UpCiAgICAgIH0KICAgIH0gZWxzZSB7CiAgICAgIFdhcm4g
+B64QJ0FueVJ1biBrYSBzZXR1cCBmaWxlIG5haGkgbWlsYS4nCiAgICAgIEluZm8gJ0Fu
+B64QeVJ1bi1TZXR1cC0wLjEuMC5leGUga28gaXNpIGZvbGRlciBtZWluIHJha2hvIGF1
+B64QciB5YWhpIGZpbGUgZG9iYXJhIGtob2xvLCB5YSB1c2Uga2h1ZCBpbnN0YWxsIGth
+B64QciBsby4nCiAgICB9CiAgfQoKICBTYXkgJycKICBTYXkgJyAgPT09PT09PT09PT09
+B64QPT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09JwogIGlmICgkc2NyaXB0
+B64QOlJlYm9vdCkgewogICAgU2F5ICcgICBTZXR1cCBwb29yYSBodWEgLSBlayByZXN0
+B64QYXJ0IGJhYWtpIGhhaS4nCiAgICBTYXkgJyAgPT09PT09PT09PT09PT09PT09PT09
+B64QPT09PT09PT09PT09PT09PT09PT09PT09JwogICAgcmV0dXJuIChTaG93LVJlYm9v
+B64QdE9mZmVyKQogIH0KICBTYXkgJyAgIFNhYiByZWFkeSBoYWkuJwogIFNheSAnICA9
+B64QPT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0nCiAg
+B64QU2F5ICcnCiAgT2sgJ0xpbnV4IChXU0wgMikgcmVhZHknCiAgT2sgKCdMaW51eCBk
+B64QaXN0cmlidXRpb246ICcgKyAkc2NyaXB0OkRpc3RybykKICBPayAnTGludXggbGli
+B64QcmFyaWVzIGluc3RhbGxlZCcKICBpZiAoJGFwcCkgeyBPayAoJ0FueVJ1bjogJyAr
+B64QICRhcHApIH0KICBTYXkgJycKICBTYXkgJyAgQW55UnVuIGtob2xvLCBMaW51eCB0
+B64QaWxlIGdyZWVuIGhvbmEgY2hhaGl5ZS4nCiAgU2F5ICcgIExpbnV4IHByb2dyYW06
+B64QIExpbnV4IHRpbGUgY2h1bm8sIGZpbGUgZHJvcCBrYXJvLCBJbnN0YWxsIGRhYmFv
+B64QLicKICBTYXkgJyAgQW5kcm9pZCAoQVBLKTogTWljcm9zb2Z0IG5lIFdpbmRvd3Mg
+B64Qa2EgQW5kcm9pZCBzdXBwb3J0IChXU0EpIDIwMjUgbWVpbiBiYW5kJwogIFNheSAn
+B64QICBrYXIgZGl5YSwgd28gZG93bmxvYWQgbmFoaSBobyBzYWt0YS4gTGludXggYXVy
+B64QIFdpbmRvd3MgcHJvZ3JhbXMgY2hhbHRlIGhhaW4uJwogIFNheSAnJwogICRleGUg
+B64QPSBHZXQtQXBwUGF0aAogIGlmICgkZXhlIC1hbmQgKFRlc3QtUGF0aCAkZXhlKSkg
+B64QewogICAgaWYgKC1ub3QgJGVudjpDSSAtYW5kIFtFbnZpcm9ubWVudF06OlVzZXJJ
+B64QbnRlcmFjdGl2ZSkgewogICAgICAkYW5zID0gUmVhZC1Ib3N0ICcgIEFueVJ1biBh
+B64QYiBraG9sdW4/IChZL04pJwogICAgICBpZiAoJGFucyAtbWF0Y2ggJ15bWXldJykg
+B64QeyBTdGFydC1Qcm9jZXNzIC1GaWxlUGF0aCAkZXhlIHwgT3V0LU51bGwgfQogICAg
+B64QfQogIH0KICByZXR1cm4gMAp9CgpmdW5jdGlvbiBJbnZva2UtU2VsZlRlc3Qgewog
+B64QICRzY3JpcHQ6VGVzdENvdW50ID0gMAogICRzY3JpcHQ6VGVzdEZhaWxzID0gMAog
+B64QIGZ1bmN0aW9uIFQoW3N0cmluZ10kbmFtZSwgW2Jvb2xdJGNvbmQpIHsKICAgICRz
+B64QY3JpcHQ6VGVzdENvdW50ID0gJHNjcmlwdDpUZXN0Q291bnQgKyAxCiAgICBpZiAo
+B64QJGNvbmQpIHsgV3JpdGUtSG9zdCAoJ1NFTEZURVNUX09LICAgJyArICRuYW1lKSB9
+B64QIGVsc2UgeyBXcml0ZS1Ib3N0ICgnU0VMRlRFU1RfRkFJTCAnICsgJG5hbWUpOyAk
+B64Qc2NyaXB0OlRlc3RGYWlscyA9ICRzY3JpcHQ6VGVzdEZhaWxzICsgMSB9CiAgfQog
+B64QICRzZWxmID0gJycKICBpZiAoJGVudjpBTllSVU5fU0VMRikgeyAkc2VsZiA9IEdl
+B64QdC1Db250ZW50ICRlbnY6QU5ZUlVOX1NFTEYgLVJhdyAtRXJyb3JBY3Rpb24gU2ls
+B64QZW50bHlDb250aW51ZSB9CiAgVCAnY2xlYW4gc3RyaXBzIHV0ZjE2IG51bCBieXRl
+B64QcycgKChDbGVhbiAoW3N0cmluZ11bY2hhcl0wICsgJ1VidW50dScgKyBbY2hhcl0w
+B64QKSkgLWVxICdVYnVudHUnKQogIFQgJ2NsZWFuIHRyaW1zIHNwYWNlcycgKChDbGVh
+B64QbiAnICB4ICAnKSAtZXEgJ3gnKQogIFQgJ3dpbmRvd3MgYnVpbGQgcmVhZHMnICgo
+B64QR2V0LUJ1aWxkKS5idWlsZCAtZ2UgMCkKICBUICdmZWF0dXJlIHN0YXRlIGNhbGxh
+B64QYmxlJyAoKEdldC1GZWF0dXJlU3RhdGUgJ1ZpcnR1YWxNYWNoaW5lUGxhdGZvcm0n
+B64QKSAtbmUgJycpCiAgVCAnZGlzdHJvIGxpc3QgY2FsbGFibGUnICgkbnVsbCAtbmUg
+B64QKEdldC1EaXN0cm9zKSkKICBUICdhcHAgcGF0aCBjYWxsYWJsZScgKCRudWxsIC1l
+B64QcSAoR2V0LUFwcFBhdGgpIC1vciAoR2V0LUFwcFBhdGgpIC1uZSAnJykKICBUICdy
+B64QZWJvb3QgY2hlY2sgY2FsbGFibGUnICgoVGVzdC1SZWJvb3RQZW5kaW5nKSAtZXEg
+B64QJHRydWUgLW9yIChUZXN0LVJlYm9vdFBlbmRpbmcpIC1lcSAkZmFsc2UpCiAgVCAn
+B64QaW50ZXJuZXQgY2hlY2sgY2FsbGFibGUnICgoVGVzdC1OZXQpIC1lcSAkdHJ1ZSAt
+B64Qb3IgKFRlc3QtTmV0KSAtZXEgJGZhbHNlKQogIFQgJ2xhdW5jaGVyIHByZXNlbnQn
+B64QICgkc2VsZi5MZW5ndGggLWd0IDEwMDApCiAgVCAnbGF1bmNoZXIgY2FycmllcyBi
+B64QYXNlNjQgcGF5bG9hZCcgKCRzZWxmIC1tYXRjaCAnQjY0UScpCiAgVCAnbGF1bmNo
+B64QZXIgY2FycmllcyBwYWNrYWdlIGxpc3QgdGV4dCcgKCRzZWxmIC1tYXRjaCAnQW55
+B64QUnVuJykKICBTYXkgJycKICBTYXkgKCdTRUxGVEVTVF9UT1RBTCAnICsgJHNjcmlw
+B64QdDpUZXN0Q291bnQgKyAnIEZBSUxTICcgKyAkc2NyaXB0OlRlc3RGYWlscykKICBp
+B64QZiAoJHNjcmlwdDpUZXN0RmFpbHMgLWVxIDApIHsgcmV0dXJuIDAgfQogIHJldHVy
+B64QbiAxCn0KCmZ1bmN0aW9uIE1haW4oW3N0cmluZ10kYWN0aW9uKSB7CiAgaWYgKCRh
+B64QY3Rpb24gLWVxICdzZWxmdGVzdCcpIHsgcmV0dXJuIChJbnZva2UtU2VsZlRlc3Qp
+B64QIH0KICBpZiAoJGFjdGlvbiAtZXEgJ3Byb2JlJykgewogICAgU2F5ICcnCiAgICBT
+B64QYXkgJyAgQW55UnVuIFNldHVwIC0gY2hlY2sgb25seS4gS3VjaCBjaGFuZ2UgbmFo
+B64QaSBob2dhLicKICAgIFNheSAnJwogICAgJHIgPSBTaG93LVByb2JlCiAgICBTYXkg
+B64QJycKICAgIGlmICgkciAtZXEgMCkgewogICAgICBTYXkgJyAgWWUgUEMgcG9vcmEg
+B64Qc2V0dXAgY2hhbGEgc2FrdGEgaGFpLiBTZXR1cCBrZSBsaXllIEFueVJ1bi1TZXR1
+B64QcC5iYXQgZG91YmxlLWNsaWNrIGthcm8uJwogICAgICBTYXkgJyAgU2V0dXAgeWUg
+B64Qa2FyZWdhOicKICAgICAgU2F5ICcgICAgMS4gV2luZG93cyBMaW51eCBzdXBwb3J0
+B64QIChXU0wgMikgb24gLSBlayByZXN0YXJ0IGNoYWhpeWUnCiAgICAgIFNheSAnICAg
+B64QIDIuIFVidW50dSBMaW51eCBpbnN0YWxsJwogICAgICBTYXkgJyAgICAzLiBBbnlS
+B64QdW4ga2kgTGludXggbGlicmFyaWVzIGluc3RhbGwnCiAgICAgIFNheSAnICAgIDQu
+B64QIEFueVJ1biBhcHAgaW5zdGFsbCcKICAgIH0gZWxzZSB7CiAgICAgIFNheSAnICBV
+B64QcGFyIGpvIGxpbmUgQkxPQ0tFRCBoYWkgdXNlIHBlaGxlIHRoZWVrIGthcm8sIHBo
+B64QaXIgc2V0dXAgZG9iYXJhIGNoYWxhby4nCiAgICB9CiAgICBTYXkgJycKICAgIHJl
+B64QdHVybiAkcgogIH0KICByZXR1cm4gKEludm9rZS1JbnN0YWxsKQp9CgokY29kZSA9
+B64QIE1haW4gJEFjdGlvbgpleGl0ICRjb2RlCg==
