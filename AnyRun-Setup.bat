@@ -15,23 +15,40 @@ rem ===========================================================================
 
 set "ANYRUN_SELF=%~f0"
 set "ACT=install"
+set "ELEVATED=0"
 set "ARG=%~1"
 if /i "%ARG%"=="--dry-run" set "ACT=probe"
 if /i "%ARG%"=="--check" set "ACT=probe"
 if /i "%ARG%"=="--self-test" set "ACT=selftest"
+if /i "%ARG%"=="--elevated" set "ELEVATED=1"
 
 if /i not "%ACT%"=="install" goto :decode
 
+call :isadmin
+if "%ISADMIN%"=="1" goto :decode
+if "%ELEVATED%"=="1" goto :noelevate
+goto :elevate
+
+:isadmin
+set "ISADMIN=0"
 net session >nul 2>&1
-if errorlevel 1 goto :elevate
-goto :decode
+if not errorlevel 1 set "ISADMIN=1"
+fltmc >nul 2>&1
+if not errorlevel 1 set "ISADMIN=1"
+goto :eof
+
+:noelevate
+echo.
+echo   [FAIL]  Administrator rights were refused, so nothing was changed.
+echo   Right-click AnyRun-Setup.bat and choose "Run as administrator".
+exit /b 3
 
 :elevate
 echo.
 echo   Administrator rights are needed for this setup.
 echo   Windows will ask you now. Click "Yes".
 echo.
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath $env:ANYRUN_SELF -Verb RunAs"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath $env:ANYRUN_SELF -ArgumentList '--elevated' -Verb RunAs"
 if errorlevel 1 (
   echo.
   echo   Administrator rights were refused, so nothing was changed.
@@ -50,7 +67,8 @@ findstr /b /c:"B64Q" "%~f0" > "%TMPD%\wrapped.txt"
     echo !L:~4!
   )
 )
-certutil -decode "%TMPD%\payload.b64" "%TMPD%\anyrun-setup.ps1" >nul 2>&1
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[IO.File]::WriteAllBytes($env:TMPD + '\anyrun-setup.ps1', [Convert]::FromBase64String((Get-Content ($env:TMPD + '\payload.b64') -Raw)))"
+if not exist "%TMPD%\anyrun-setup.ps1" certutil -decode "%TMPD%\payload.b64" "%TMPD%\anyrun-setup.ps1" >nul 2>&1
 if not exist "%TMPD%\anyrun-setup.ps1" goto :decodefail
 powershell -NoProfile -ExecutionPolicy Bypass -File "%TMPD%\anyrun-setup.ps1" -Action %ACT%
 set "RC=%ERRORLEVEL%"
