@@ -1,0 +1,128 @@
+name: anyrun-setup-test
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  anyrun-setup:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Record state before
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $before = @{}
+          foreach ($f in @('Microsoft-Windows-Subsystem-Linux','VirtualMachinePlatform')) {
+            try { $before[$f] = (Get-WindowsOptionalFeature -Online -FeatureName $f).State.ToString() } catch { $before[$f] = 'unknown' }
+          }
+          $before.GetEnumerator() | ForEach-Object { Write-Host ("BEFORE_FEATURE " + $_.Key + " " + $_.Value) }
+          $before | ConvertTo-Json | Set-Content state-before.json
+          wsl.exe --status 2>&1 | Out-String | Set-Content wsl-before.txt
+          wsl.exe -l -v 2>&1 | Out-String | Set-Content wsl-list-before.txt
+          Get-Content wsl-list-before.txt | ForEach-Object { Write-Host ("BEFORE_WSL " + ($_ -replace "`0",'')) }
+
+      - name: Batch file line endings
+        shell: pwsh
+        run: |
+          $b = [IO.File]::ReadAllBytes('AnyRun-Setup.bat')
+          $lf = 0; $crlf = 0
+          for ($i = 0; $i -lt $b.Length; $i++) {
+            if ($b[$i] -eq 10) { if ($i -gt 0 -and $b[$i-1] -eq 13) { $crlf++ } else { $lf++ } }
+          }
+          Write-Host ("LINES_CRLF=" + $crlf + " LINES_BARE_LF=" + $lf)
+          if ($lf -ne 0) { throw 'batch file has bare LF line endings' }
+          if ($crlf -lt 100) { throw 'batch file looks truncated' }
+
+      - name: Check-only run (must change nothing)
+        shell: cmd
+        run: |
+          AnyRun-Setup.bat --dry-run > dryrun1.txt 2>&1
+          echo DRYRUN1_EXIT=%ERRORLEVEL%
+          type dryrun1.txt
+
+      - name: Assert check-only output
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $t = Get-Content dryrun1.txt -Raw
+          Write-Host $t
+          foreach ($m in @('CHECK_OS','CHECK_ARCH','CHECK_ADMIN','CHECK_INTERNET','CHECK_VIRT','CHECK_FEATURE_WSL','CHECK_FEATURE_VMP','CHECK_WSL_STATUS','CHECK_DISTROS','CHECK_APP','CHECK_REBOOT','RESULT')) {
+            if ($t -notmatch [regex]::Escape($m)) { throw "missing marker $m" }
+          }
+          if ($t -match 'SELF_ERROR') { throw 'self extraction failed' }
+          if ($t -notmatch 'RESULT\s+(OK|BLOCKED)') { throw 'no verdict line' }
+          Write-Host 'DRYRUN_ASSERT_OK'
+
+      - name: Self-test
+        shell: cmd
+        run: |
+          AnyRun-Setup.bat --self-test > selftest.txt 2>&1
+          echo SELFTEST_EXIT=%ERRORLEVEL%
+          type selftest.txt
+
+      - name: Assert self-test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $t = Get-Content selftest.txt -Raw
+          if ($t -notmatch 'SELFTEST_TOTAL\s+(\d+)\s+FAILS\s+0') { throw 'self-test failed' }
+          if ($t -match 'SELFTEST_FAIL') { throw 'a self-test check failed' }
+          Write-Host 'SELFTEST_ASSERT_OK'
+
+      - name: Second check-only run (idempotent, still no changes)
+        shell: cmd
+        run: |
+          AnyRun-Setup.bat --dry-run > dryrun2.txt 2>&1
+          echo DRYRUN2_EXIT=%ERRORLEVEL%
+
+      - name: Assert nothing changed on the machine
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $before = Get-Content state-before.json -Raw | ConvertFrom-Json
+          foreach ($f in @('Microsoft-Windows-Subsystem-Linux','VirtualMachinePlatform')) {
+            $now = 'unknown'
+            try { $now = (Get-WindowsOptionalFeature -Online -FeatureName $f).State.ToString() } catch { }
+            Write-Host ("AFTER_FEATURE " + $f + " " + $now)
+            if ($before.$f -ne $now) { throw "feature $f changed from $($before.$f) to $now" }
+          }
+          wsl.exe -l -v 2>&1 | Out-String | Set-Content wsl-list-after.txt
+          $b = (Get-Content wsl-list-before.txt -Raw) -replace "`0",''
+          $a = (Get-Content wsl-list-after.txt -Raw) -replace "`0",''
+          if ($b.Trim() -ne $a.Trim()) { throw 'the WSL distribution list changed' }
+          $d1 = (Get-Content dryrun1.txt -Raw) -replace "`r",''
+          $d2 = (Get-Content dryrun2.txt -Raw) -replace "`r",''
+          $keep = { param($s) (($s -split "`n") | Where-Object { $_ -match '^(CHECK_|RESULT)' }) -join "`n" }
+          if ((& $keep $d1) -ne (& $keep $d2)) { throw 'two check-only runs disagreed' }
+          Write-Host 'NO_CHANGES_OK'
+
+      - name: Real install path, guard rails only
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $t = Get-Content dryrun1.txt -Raw
+          if ($t -match 'CHECK_OS_SUPPORTED\s+no') {
+            Write-Host 'RUNNER_OS_UNSUPPORTED_FOR_REAL_INSTALL: the guard stops before any change, which is the designed behaviour'
+          } else {
+            Write-Host 'RUNNER_OS_SUPPORTED: the real install would proceed on a supported PC'
+          }
+          $virt = ($t -split "`n" | Where-Object { $_ -match 'CHECK_VIRT' })
+          Write-Host ("RUNNER_VIRT " + $virt)
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: anyrun-setup-logs
+          path: |
+            dryrun1.txt
+            dryrun2.txt
+            selftest.txt
+            wsl-list-before.txt
+            wsl-list-after.txt
